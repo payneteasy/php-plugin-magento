@@ -125,7 +125,11 @@ extends         Mage_Core_Controller_Front_Action
     public function processAction()
     {
         $orderId  = $this->getRequestOrderId();
-        $callback = $_REQUEST;
+        // Request fields only: cookies are not part of the gateway data
+        $callback = array_merge($_GET, $_POST);
+
+        // The gateway's own notification (callback=1) is answered at once, without a redirect
+        $isServerCallback = (string) $this->getRequest()->getParam('callback') === '1';
 
         try
         {
@@ -136,7 +140,18 @@ extends         Mage_Core_Controller_Front_Action
         {
             Mage::log("There was an error occured for Order '{$orderId}': \n" . PaynetEasy_Paynet_Model_Abstract::safeErrorText($e), Zend_Log::ERR);
             Mage::log(PaynetEasy_Paynet_Model_Abstract::safeErrorText($e), Zend_Log::ERR, 'exception.log');
+
+            if ($isServerCallback)
+            {
+                return $this->answerServerCallback(false);
+            }
+
             return $this->errorRedirect('technical_error');
+        }
+
+        if ($isServerCallback)
+        {
+            return $this->answerServerCallback(true);
         }
 
         if ($response->isApproved())
@@ -148,6 +163,21 @@ extends         Mage_Core_Controller_Front_Action
             Mage::log("Payment is not passed for Order '{$orderId}'", Zend_Log::DEBUG);
             $this->errorRedirect('payment_not_passed');
         }
+    }
+
+    /**
+     * Answers the gateway's server callback with a short text, without a redirect
+     *
+     * @param       bool        $processed      True if the notification was processed
+     */
+    protected function answerServerCallback($processed)
+    {
+        $this
+            ->getResponse()
+            ->setHttpResponseCode($processed ? 200 : 400)
+            ->setHeader('Content-Type', 'text/plain', true)
+            ->setBody($processed ? 'OK' : 'ERROR')
+        ;
     }
 
     /**

@@ -459,35 +459,37 @@ extends         Mage_Payment_Model_Method_Abstract
 
     /**
      * Checks the amount and the currency of an approved gateway answer with the order.
-     * A field missing from the answer is not checked.
+     * The status answer always has them: an answer without them is not accepted.
      *
      * @param       ArrayAccess|array       $answer         Gateway answer
      * @param       MageOrder               $mageOrder      Magento order
      *
-     * @throws      ValidationException                     Amount or currency differ from the order
+     * @throws      ValidationException                     Amount or currency missing or differ from the order
      */
     protected function assertOrderAmountAndCurrency($answer, MageOrder $mageOrder)
     {
-        if (isset($answer['amount']) && is_scalar($answer['amount']) && trim((string) $answer['amount']) !== '')
+        foreach (array('amount', 'currency') as $field)
         {
-            $amount   = trim((string) $answer['amount']);
-            $expected = round((float) $mageOrder->getGrandTotal(), 2);
-
-            if (!is_numeric($amount) || round((float) $amount * 100) != round($expected * 100))
+            if (!isset($answer[$field]) || !is_scalar($answer[$field]) || trim((string) $answer[$field]) === '')
             {
-                throw new ValidationException("Approved amount '{$amount}' does not equal the order amount");
+                throw new ValidationException("Approved answer has no {$field}");
             }
         }
 
-        if (isset($answer['currency']) && is_scalar($answer['currency']) && trim((string) $answer['currency']) !== '')
-        {
-            $currency      = strtoupper(trim((string) $answer['currency']));
-            $orderCurrency = strtoupper(trim((string) $mageOrder->getOrderCurrencyCode()));
+        $amount   = trim((string) $answer['amount']);
+        $expected = round((float) $mageOrder->getGrandTotal(), 2);
 
-            if ($currency !== $orderCurrency)
-            {
-                throw new ValidationException("Approved currency '{$currency}' does not equal the order currency");
-            }
+        if (!is_numeric($amount) || round((float) $amount * 100) != round($expected * 100))
+        {
+            throw new ValidationException("Approved amount '{$amount}' does not equal the order amount");
+        }
+
+        $currency      = strtoupper(trim((string) $answer['currency']));
+        $orderCurrency = strtoupper(trim((string) $mageOrder->getOrderCurrencyCode()));
+
+        if ($currency !== $orderCurrency)
+        {
+            throw new ValidationException("Approved currency '{$currency}' does not equal the order currency");
         }
     }
 

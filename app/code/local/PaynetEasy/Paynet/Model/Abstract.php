@@ -103,6 +103,21 @@ extends         Mage_Payment_Model_Method_Abstract
     const ORDER_LOCK_TIMEOUT            = 30;
 
     /**
+     * Gateway fields kept in the order transaction (see getGatewayDetails())
+     */
+    const RAW_DETAILS_FIELDS            = array
+    (
+        'status',
+        'orderid',
+        'client_orderid',
+        'amount',
+        'currency',
+        'transaction-type',
+        'merchant-order-id',
+        'paynet-order-id',
+    );
+
+    /**
      * Instantiate state and set it to state object
      *
      * @param       string            $paymentAction
@@ -230,6 +245,12 @@ extends         Mage_Payment_Model_Method_Abstract
             return $response;
         }
 
+        // An approved answer must be for the amount and currency of this order
+        if ($paynetTransaction->isApproved())
+        {
+            $this->assertOrderAmountAndCurrency($response, $mageOrder);
+        }
+
         // The customer return, the callback and this page may come together:
         // the order is changed by one of them only
         if (!$this->lockOrder($mageOrder))
@@ -253,7 +274,7 @@ extends         Mage_Payment_Model_Method_Abstract
             }
             else
             {
-                $this->cancelOrder($mageOrder, $this->getLastErrorMessage($paynetTransaction), $response->getArrayCopy());
+                $this->cancelOrder($mageOrder, $this->getLastErrorMessage($paynetTransaction), $this->getGatewayDetails($response->getArrayCopy()));
             }
         }
         finally
@@ -333,7 +354,7 @@ extends         Mage_Payment_Model_Method_Abstract
             }
             else
             {
-                $this->cancelOrder($mageOrder, $this->getLastErrorMessage($paynetTransaction), $callbackResponse->getArrayCopy());
+                $this->cancelOrder($mageOrder, $this->getLastErrorMessage($paynetTransaction), $this->getGatewayDetails($callbackResponse->getArrayCopy()));
             }
         }
         finally
@@ -411,6 +432,63 @@ extends         Mage_Payment_Model_Method_Abstract
         $error = $paynetTransaction->getLastError();
 
         return $error ? (string) $error->getMessage() : '';
+    }
+
+    /**
+     * Gateway fields kept in the order transaction. Cookies, card data and
+     * any other request fields are not kept.
+     *
+     * @param       array           $data           Gateway answer or callback data
+     *
+     * @return      array                           Gateway fields only
+     */
+    protected function getGatewayDetails(array $data)
+    {
+        $details = array();
+
+        foreach (self::RAW_DETAILS_FIELDS as $field)
+        {
+            if (isset($data[$field]) && is_scalar($data[$field]))
+            {
+                $details[$field] = (string) $data[$field];
+            }
+        }
+
+        return $details;
+    }
+
+    /**
+     * Checks the amount and the currency of an approved gateway answer with the order.
+     * A field missing from the answer is not checked.
+     *
+     * @param       ArrayAccess|array       $answer         Gateway answer
+     * @param       MageOrder               $mageOrder      Magento order
+     *
+     * @throws      ValidationException                     Amount or currency differ from the order
+     */
+    protected function assertOrderAmountAndCurrency($answer, MageOrder $mageOrder)
+    {
+        if (isset($answer['amount']) && is_scalar($answer['amount']) && trim((string) $answer['amount']) !== '')
+        {
+            $amount   = trim((string) $answer['amount']);
+            $expected = round((float) $mageOrder->getGrandTotal(), 2);
+
+            if (!is_numeric($amount) || round((float) $amount * 100) != round($expected * 100))
+            {
+                throw new ValidationException("Approved amount '{$amount}' does not equal the order amount");
+            }
+        }
+
+        if (isset($answer['currency']) && is_scalar($answer['currency']) && trim((string) $answer['currency']) !== '')
+        {
+            $currency      = strtoupper(trim((string) $answer['currency']));
+            $orderCurrency = strtoupper(trim((string) $mageOrder->getOrderCurrencyCode()));
+
+            if ($currency !== $orderCurrency)
+            {
+                throw new ValidationException("Approved currency '{$currency}' does not equal the order currency");
+            }
+        }
     }
 
     /**
@@ -616,7 +694,9 @@ extends         Mage_Payment_Model_Method_Abstract
         {
             $queryConfig
                 ->setRedirectUrl($redirectUrl)
-                ->setCallbackUrl($redirectUrl)
+                // The gateway's own notification has its own address (callback=1):
+                // it is answered at once, without a redirect
+                ->setCallbackUrl($redirectUrl . (strpos($redirectUrl, '?') === false ? '?' : '&') . 'callback=1')
             ;
         }
     }

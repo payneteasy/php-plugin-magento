@@ -186,15 +186,36 @@ extends         Mage_Payment_Model_Method_Abstract
         $magePayment        = $mageOrder->getPayment();
         $paynetTransaction  = $this->getPaynetTransaction($mageOrder, $callbackUrl);
 
+        $gatewayResponse = null;
+
         try
         {
-            $response = $this
-                ->getPaymentProcessor()
-                ->executeQuery($this->_initialApiMethod, $paynetTransaction);
+            $response = $this->executeQuery($this->_initialApiMethod, $paynetTransaction, $gatewayResponse);
         }
         catch (Exception $e)
         {
+            // No answer to the card sale, or an answer that did not pass the checks: the card
+            // may have been charged. The order is not cancelled and no new sale is started
+            // for it; the merchant checks the payment.
+            if (    $this->_initialApiMethod === 'sale'
+                &&  (   $e instanceof \PaynetEasy\PaynetEasyApi\Exception\RequestException
+                     || $e instanceof ResponseException
+                     || ($e instanceof ValidationException && $gatewayResponse)))
+            {
+                $magePayment->setAdditionalInformation('paynet_unknown_result', 1)->save();
+                $mageOrder->addStatusHistoryComment(Mage::helper('paynet')->__('payment_unknown_comment'))->save();
+                throw $e;
+            }
+
             $this->cancelOrder($mageOrder, "Order '{$orderId}' cancelled, error occured", $this->toAdditionalData($e));
+
+            // The customer data did not pass the checks: nothing was sent, the customer
+            // gets the cart back to correct the address and place the order again
+            if ($e instanceof ValidationException && !$gatewayResponse)
+            {
+                $this->restoreQuote($mageOrder);
+            }
+
             throw $e;
         }
 
@@ -229,10 +250,30 @@ extends         Mage_Payment_Model_Method_Abstract
         $this->assertOwnOrder($mageOrder, $orderId);
         $paynetTransaction  = $this->getPaynetTransaction($mageOrder);
 
-        // An error (network, gateway) says nothing about the payment: the order is not cancelled
-        $response = $this
-            ->getPaymentProcessor()
-            ->executeQuery('status', $paynetTransaction);
+        // An error (network, gateway) says nothing about the payment: the order is not cancelled.
+        // A checked answer with the status "error" is a final refusal: the library reports
+        // it with an exception, the order is cancelled like for "declined".
+        $gatewayResponse = null;
+
+        try
+        {
+            $response = $this->executeQuery('status', $paynetTransaction, $gatewayResponse);
+        }
+        catch (Exception $e)
+        {
+            // Only a status answer of this order with the status "error" is final;
+            // an error answer to the request itself says nothing about the payment
+            if (   $e instanceof ValidationException
+                || !($e instanceof PaynetException)
+                || !$gatewayResponse
+                || $gatewayResponse->getType() !== 'status-response'
+                || $gatewayResponse->getStatus() !== PaynetTransaction::STATUS_ERROR)
+            {
+                throw $e;
+            }
+
+            $response = $gatewayResponse;
+        }
 
         // Only an order waiting for payment changes its state
         if ($mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT)
@@ -298,14 +339,17 @@ extends         Mage_Payment_Model_Method_Abstract
     public function finishSale($orderId, array $callback)
     {
         $mageOrder = $this->getMageOrder($orderId);
+        // Only scalar fields: an array value (status[]=1) is not data of the gateway
+        $callback = array_filter($callback, 'is_scalar');
         $callbackResponse = new CallbackResponse($callback);
 
         $this->assertOwnOrder($mageOrder, $orderId);
 
-        // Only an order waiting for payment changes its state
+        // Only an order waiting for payment changes its state. For any other order the
+        // result shown is the state of the order, never the status field of the request.
         if ($mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT)
         {
-            return $callbackResponse;
+            return $this->orderStateResponse($mageOrder);
         }
 
         // The customer return, the callback and the status page may come together:
@@ -322,7 +366,7 @@ extends         Mage_Payment_Model_Method_Abstract
 
             if ($mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT)
             {
-                return $callbackResponse;
+                return $this->orderStateResponse($mageOrder);
             }
 
             $paynetTransaction = $this->getPaynetTransaction($mageOrder);
@@ -616,10 +660,12 @@ extends         Mage_Payment_Model_Method_Abstract
             ->getPayment()
             ->getBillingAddress()
             ->setCountry($mageAddress->getCountryId())
-            ->setCity($mageAddress->getCity())
-            ->setFirstLine($mageAddress->getStreet1())
-            ->setZipCode($mageAddress->getPostcode())
-            ->setPhone($mageAddress->getTelephone())
+            // City and street up to 50 characters, postcode up to 10, a phone of 6-15
+            // characters: the limits of the gateway
+            ->setCity(self::cut($mageAddress->getCity(), 50))
+            ->setFirstLine(self::cut($mageAddress->getStreet1(), 50))
+            ->setZipCode(self::cut($mageAddress->getPostcode(), 10))
+            ->setPhone(self::gatewayPhone($mageAddress->getTelephone()))
         ;
 
         if (Validator::validateByRule($mageAddress->getRegionCode(), Validator::COUNTRY, false))
@@ -649,16 +695,30 @@ extends         Mage_Payment_Model_Method_Abstract
 
         $card = method_exists($this, 'takeCardData')
               ? $this->takeCardData()
-              : array('number' => '', 'cid' => '');
+              : array('number' => '', 'cid' => '', 'owner' => '', 'month' => '', 'year' => '');
+
+        // The holder and the expiry date come with the card data of the session; an order
+        // placed by an earlier version still has them in the payment of the quote
+        $owner = $card['owner'] !== '' ? $card['owner'] : (string) $magePayment->getCcOwner();
+        $month = $card['month'] !== '' ? $card['month'] : (string) $magePayment->getCcExpMonth();
+        $year  = $card['year']  !== '' ? $card['year']  : (string) $magePayment->getCcExpYear();
 
         $paynetTransaction
             ->getPayment()
             ->getCreditCard()
-            ->setCardPrintedName($magePayment->getCcOwner())
+            ->setCardPrintedName($owner)
             ->setCreditCardNumber($card['number'])
-            ->setExpireMonth($magePayment->getCcExpMonth())
-            ->setExpireYear(substr($magePayment->getCcExpYear(), 2))
+            ->setExpireMonth($month)
+            ->setExpireYear(substr($year, 2))
             ->setCvv2($card['cid'])
+        ;
+
+        // The payment of the order keeps only the last four digits: the holder and the
+        // expiry date copied from the quote are removed (saved with the payment or the order)
+        $mageOrder->getPayment()
+            ->setCcOwner(null)
+            ->setCcExpMonth(null)
+            ->setCcExpYear(null)
         ;
     }
 
@@ -779,6 +839,97 @@ extends         Mage_Payment_Model_Method_Abstract
     }
     
     /**
+     * Executes a query; when it fails, $gatewayResponse gets the answer of the gateway,
+     * or stays NULL when there was none (nothing sent, or no answer).
+     *
+     * @param       string                  $queryName
+     * @param       PaynetTransaction       $paynetTransaction
+     * @param       mixed                   $gatewayResponse
+     *
+     * @return      \PaynetEasy\PaynetEasyApi\Transport\Response
+     */
+    protected function executeQuery($queryName, PaynetTransaction $paynetTransaction, &$gatewayResponse)
+    {
+        $processor = new PaymentProcessor;
+        $processor->setHandler(PaymentProcessor::HANDLER_CATCH_EXCEPTION,
+            function (Exception $e, $transaction, $response = null) use (&$gatewayResponse)
+            {
+                $gatewayResponse = $response;
+                throw $e;
+            });
+
+        return $processor->executeQuery($queryName, $paynetTransaction);
+    }
+
+    /**
+     * The result of an order that does not wait for payment, from its state.
+     *
+     * @param       MageOrder       $mageOrder
+     *
+     * @return      CallbackResponse
+     */
+    protected function orderStateResponse(MageOrder $mageOrder)
+    {
+        $paid = in_array($mageOrder->getState(), array(MageOrder::STATE_PROCESSING, MageOrder::STATE_COMPLETE), true)
+             && (float) $mageOrder->getTotalPaid() > 0;
+
+        return new CallbackResponse(array('status' => $paid ? PaynetTransaction::STATUS_APPROVED : PaynetTransaction::STATUS_DECLINED));
+    }
+
+    /**
+     * Gives the customer the cart of the order back (the order was not paid).
+     *
+     * @param       MageOrder       $mageOrder
+     */
+    protected function restoreQuote(MageOrder $mageOrder)
+    {
+        try
+        {
+            $quote = Mage::getModel('sales/quote')->load($mageOrder->getQuoteId());
+            if ($quote->getId())
+            {
+                $quote->setIsActive(1)->setReservedOrderId(null)->save();
+                Mage::getSingleton('checkout/session')->replaceQuote($quote);
+            }
+        }
+        catch (Exception $e)
+        {
+            Mage::log('The cart of the order was not restored: ' . self::safeErrorText($e), Zend_Log::ERR);
+        }
+    }
+
+    /**
+     * The phone in the form the gateway takes (6-15 characters), or an empty string.
+     *
+     * @param       string      $phone
+     *
+     * @return      string
+     */
+    public static function gatewayPhone($phone)
+    {
+        $phone  = trim((string) $phone);
+        $digits = preg_replace('/\D+/', '', $phone);
+        $phone  = ($digits !== '' && strpos($phone, '+') === 0 ? '+' : '') . $digits;
+
+        return strlen($phone) >= 6 && strlen($phone) <= 15 ? $phone : '';
+    }
+
+    /**
+     * The text cut to the given number of characters.
+     *
+     * @param       string      $text
+     * @param       integer     $length
+     *
+     * @return      string
+     */
+    public static function cut($text, $length)
+    {
+        $text = trim((string) $text);
+
+        return function_exists('mb_substr') ? mb_substr($text, 0, $length, 'UTF-8') : substr($text, 0, $length);
+    }
+
+    /**
      * Converts exception to string and returns it as transaction additional information array.
      * 
      * @param       Exception       $e          Exception to convert.
@@ -799,7 +950,7 @@ extends         Mage_Payment_Model_Method_Abstract
      */
     public static function safeErrorText(Exception $e)
     {
-        $message = preg_replace("/Value '[^']*'/", "Value '***'", $e->getMessage());
+        $message = preg_replace("/Value '[^']*'/i", "Value '***'", $e->getMessage());
         $message = preg_replace('/\d{6,}/', '***', $message);
 
         return get_class($e) . ': ' . $message;

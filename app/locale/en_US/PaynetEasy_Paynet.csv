@@ -10,3 +10,6 @@
 "status_title","Payment being processed"
 "cutomer_redirected","Customer was redirected to PaynetEasy"
 "cutomer_returned","Customer was returned from PaynetEasy"
+"payment_unknown","The result of the payment is not known yet. Please do not pay the order again: the store will check the payment and contact you."
+"customer_data_invalid","The payment could not be started: please check the billing address and phone number and place the order again."
+"payment_unknown_comment","No answer from PaynetEasy to the card payment request. The payment may have been made: check it in the PaynetEasy merchant interface before any action with the order."

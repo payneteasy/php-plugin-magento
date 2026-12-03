@@ -81,10 +81,14 @@ extends PaynetEasy_Paynet_Model_Abstract
 
         if ($info->getCcNumber())
         {
+            // The holder and the expiry date travel with the card, not with the payment
             $card = json_encode(array
             (
                 'number' => (string) $info->getCcNumber(),
                 'cid'    => (string) $info->getCcCid(),
+                'owner'  => (string) $info->getCcOwner(),
+                'month'  => (string) $info->getCcExpMonth(),
+                'year'   => (string) $info->getCcExpYear(),
             ));
 
             Mage::getSingleton('checkout/session')->setPaynetEasyCard(array
@@ -96,11 +100,15 @@ extends PaynetEasy_Paynet_Model_Abstract
             $info->setCcLast4(substr((string) $info->getCcNumber(), -4));
         }
 
+        // Only the last four digits stay with the payment
         $info
             ->setCcNumber(null)
             ->setCcCid(null)
             ->setCcNumberEnc(null)
-            ->setCcCidEnc(null);
+            ->setCcCidEnc(null)
+            ->setCcOwner(null)
+            ->setCcExpMonth(null)
+            ->setCcExpYear(null);
 
         return $this;
     }
@@ -126,6 +134,9 @@ extends PaynetEasy_Paynet_Model_Abstract
         (
             'number' => is_array($data) && isset($data['number']) ? (string) $data['number'] : '',
             'cid'    => is_array($data) && isset($data['cid'])    ? (string) $data['cid']    : '',
+            'owner'  => is_array($data) && isset($data['owner'])  ? (string) $data['owner']  : '',
+            'month'  => is_array($data) && isset($data['month'])  ? (string) $data['month']  : '',
+            'year'   => is_array($data) && isset($data['year'])   ? (string) $data['year']   : '',
         );
     }
 

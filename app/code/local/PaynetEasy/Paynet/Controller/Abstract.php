@@ -48,6 +48,18 @@ extends         Mage_Core_Controller_Front_Action
         {
             Mage::log("There was an error occured for Order '{$orderId}': \n" . PaynetEasy_Paynet_Model_Abstract::safeErrorText($e), Zend_Log::ERR);
             Mage::log(PaynetEasy_Paynet_Model_Abstract::safeErrorText($e), Zend_Log::ERR, 'exception.log');
+
+            // The customer is told what happened: unknown result, or data to correct
+            if ($e instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException)
+            {
+                return $this->errorRedirect('customer_data_invalid');
+            }
+            if (   $e instanceof \PaynetEasy\PaynetEasyApi\Exception\RequestException
+                || $e instanceof \PaynetEasy\PaynetEasyApi\Exception\ResponseException)
+            {
+                return $this->errorRedirect($this->getModelCode() === 'sale' ? 'payment_unknown' : 'technical_error');
+            }
+
             return $this->errorRedirect('technical_error');
         }
 

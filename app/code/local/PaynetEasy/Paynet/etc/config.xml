@@ -3,7 +3,7 @@
 <config>
     <modules>
         <PaynetEasy_Paynet>
-            <version>0.2.2</version>
+            <version>1.1.13</version>
         </PaynetEasy_Paynet>
     </modules>
     <global>

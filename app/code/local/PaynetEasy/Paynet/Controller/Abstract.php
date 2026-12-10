@@ -39,25 +39,23 @@ extends         Mage_Core_Controller_Front_Action
         
         try
         {
-            $this
-                ->getModel()
-                ->startSale($orderId, $callbackUrl)
-            ;
+            $model = $this->getModel();
+            $model->startSale($orderId, $callbackUrl);
         }
         catch (Exception $e)
         {
             Mage::log("There was an error occured for Order '{$orderId}': \n" . PaynetEasy_Paynet_Model_Abstract::safeErrorText($e), Zend_Log::ERR);
             Mage::log(PaynetEasy_Paynet_Model_Abstract::safeErrorText($e), Zend_Log::ERR, 'exception.log');
 
-            // The customer is told what happened: unknown result, or data to correct
+            // The customer is told what happened: the payment may have been made (the model says so),
+            // data to correct (the request did not leave), or a technical error
+            if ($this->getModel()->isResultUnknown())
+            {
+                return $this->errorRedirect('payment_unknown');
+            }
             if ($e instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException)
             {
                 return $this->errorRedirect('customer_data_invalid');
-            }
-            if (   $e instanceof \PaynetEasy\PaynetEasyApi\Exception\RequestException
-                || $e instanceof \PaynetEasy\PaynetEasyApi\Exception\ResponseException)
-            {
-                return $this->errorRedirect($this->getModelCode() === 'sale' ? 'payment_unknown' : 'technical_error');
             }
 
             return $this->errorRedirect('technical_error');
@@ -96,6 +94,12 @@ extends         Mage_Core_Controller_Front_Action
         {
             Mage::log("There was an error occured for Order '{$orderId}': \n" . PaynetEasy_Paynet_Model_Abstract::safeErrorText($e), Zend_Log::ERR);
             Mage::log(PaynetEasy_Paynet_Model_Abstract::safeErrorText($e), Zend_Log::ERR, 'exception.log');
+            // The order still waits for its payment: the payment may be made, the customer must not pay again
+            if ($this->getModel()->isPendingPayment($orderId))
+            {
+                return $this->errorRedirect('payment_unknown');
+            }
+
             return $this->errorRedirect('technical_error');
         }
 
@@ -156,6 +160,14 @@ extends         Mage_Core_Controller_Front_Action
             if ($isServerCallback)
             {
                 return $this->answerServerCallback(false);
+            }
+
+            // Another request processes the order (it may be the notification of an approved
+            // payment): the customer is not told that the payment failed
+            if (    $e->getCode() === PaynetEasy_Paynet_Model_Abstract::LOCK_ERROR_CODE
+                ||  $this->getModel()->isPendingPayment($orderId))
+            {
+                return $this->errorRedirect('payment_unknown');
             }
 
             return $this->errorRedirect('technical_error');

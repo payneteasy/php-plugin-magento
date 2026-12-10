@@ -103,6 +103,11 @@ extends         Mage_Payment_Model_Method_Abstract
     const ORDER_LOCK_TIMEOUT            = 30;
 
     /**
+     * Code of the exception for an order that another request is processing
+     */
+    const LOCK_ERROR_CODE               = 423;
+
+    /**
      * Gateway fields kept in the order transaction (see getGatewayDetails())
      */
     const RAW_DETAILS_FIELDS            = array
@@ -169,6 +174,22 @@ extends         Mage_Payment_Model_Method_Abstract
     }
 
     /**
+     * True if the last startSale() ended without a usable answer after the request had left:
+     * the payment may have been made
+     *
+     * @var bool
+     */
+    protected $resultUnknown = false;
+
+    /**
+     * @return      bool
+     */
+    public function isResultUnknown()
+    {
+        return $this->resultUnknown;
+    }
+
+    /**
      * Starts order processing.
      * Method executes query to PaynetEasy gateway and returns response from gateway.
      * After that user must be:
@@ -184,34 +205,65 @@ extends         Mage_Payment_Model_Method_Abstract
     {
         $mageOrder          = $this->getMageOrder($orderId);
         $magePayment        = $mageOrder->getPayment();
-        $paynetTransaction  = $this->getPaynetTransaction($mageOrder, $callbackUrl);
 
         $gatewayResponse = null;
+        $markerSaved     = false;
 
         try
         {
+            $paynetTransaction = $this->getPaynetTransaction($mageOrder, $callbackUrl);
+
+            // A card sale is marked before its request leaves: if this request is killed (a time
+            // limit of the web server, a fatal error) while the gateway approves the payment, the
+            // signed notification of the gateway can still be accepted for the order.
+            if ($this->_initialApiMethod === 'sale')
+            {
+                $magePayment->setAdditionalInformation('paynet_unknown_result', time())->save();
+                $markerSaved = true;
+            }
+
             $response = $this->executeQuery($this->_initialApiMethod, $paynetTransaction, $gatewayResponse);
         }
-        catch (Exception $e)
+        catch (\Throwable $caught)
         {
-            // No answer to the card sale, or an answer that did not pass the checks: the card
-            // may have been charged. The order is not cancelled and no new sale is started
-            // for it; the merchant checks the payment.
-            if (    $this->_initialApiMethod === 'sale'
-                &&  (   $e instanceof \PaynetEasy\PaynetEasyApi\Exception\RequestException
-                     || $e instanceof ResponseException
-                     || ($e instanceof ValidationException && $gatewayResponse)))
+            $e = $caught instanceof Exception ? $caught : new RuntimeException('Unexpected error: ' . get_class($caught));
+
+            // A request that never left: the library says so (no connection), or the gateway answered
+            // with a 4xx code (the request was not accepted). The payment is not made.
+            $requestError = $e instanceof \PaynetEasy\PaynetEasyApi\Exception\RequestException;
+            $neverSent    = $requestError
+                         && (   (method_exists($e, 'isConnected') && !$e->isConnected())
+                             || ($e->getCode() >= 400 && $e->getCode() < 500));
+
+            // Nothing left, or the gateway answered with an error of its own (a plain gateway error,
+            // the payment is not made): the order is cancelled. Anything else after the sale request
+            // may have charged the card: the order is not cancelled and no new sale is started for
+            // it, the merchant checks the payment.
+            $definiteNo = $neverSent
+                       || ($e instanceof ValidationException && !$gatewayResponse)
+                       || get_class($e) === 'PaynetEasy\\PaynetEasyApi\\Exception\\PaynetException';
+
+            if ($markerSaved && !$definiteNo)
             {
-                $magePayment->setAdditionalInformation('paynet_unknown_result', 1)->save();
+                $this->resultUnknown = true;
                 $mageOrder->addStatusHistoryComment(Mage::helper('paynet')->__('payment_unknown_comment'))->save();
                 throw $e;
             }
 
+            if ($markerSaved)
+            {
+                $magePayment->unsAdditionalInformation('paynet_unknown_result')->save();
+            }
+
             $this->cancelOrder($mageOrder, "Order '{$orderId}' cancelled, error occured", $this->toAdditionalData($e));
 
-            // The customer data did not pass the checks: nothing was sent, the customer
-            // gets the cart back to correct the address and place the order again
-            if ($e instanceof ValidationException && !$gatewayResponse)
+            // Nothing was sent: the customer gets the cart back to correct the data and place the
+            // order again
+            if (    $neverSent
+                ||  (    !$gatewayResponse
+                     && !$requestError
+                     && !($e instanceof ResponseException)
+                     && get_class($e) !== 'PaynetEasy\\PaynetEasyApi\\Exception\\PaynetException'))
             {
                 $this->restoreQuote($mageOrder);
             }
@@ -219,6 +271,8 @@ extends         Mage_Payment_Model_Method_Abstract
             throw $e;
         }
 
+        // The sale has a payment id: it is not unknown any more
+        $magePayment->unsAdditionalInformation('paynet_unknown_result');
         $magePayment->setTransactionId($paynetTransaction->getPayment()->getPaynetId());
         $magePayment
             ->addTransaction(MageTransaction::TYPE_PAYMENT)
@@ -349,14 +403,18 @@ extends         Mage_Payment_Model_Method_Abstract
         // result shown is the state of the order, never the status field of the request.
         if ($mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT)
         {
+            $this->noteLateApproval($mageOrder, $callback);
+
             return $this->orderStateResponse($mageOrder);
         }
 
         // The customer return, the callback and the status page may come together:
-        // the order is changed by one of them only
+        // the order is changed by one of them only. Without the lock nothing is decided: the
+        // unsigned status field of the request is not an answer, and the gateway repeats a
+        // notification that was not processed.
         if (!$this->lockOrder($mageOrder))
         {
-            return $callbackResponse;
+            throw new RuntimeException('The order is being processed by another request', self::LOCK_ERROR_CODE);
         }
 
         try
@@ -371,6 +429,20 @@ extends         Mage_Payment_Model_Method_Abstract
 
             $paynetTransaction = $this->getPaynetTransaction($mageOrder);
             $paynetTransaction->setStatus(PaynetTransaction::STATUS_PROCESSING);
+
+            // A card sale that got no answer has no payment id: the id of a signed notification is
+            // taken for the check. The library checks the signature (it covers the id) and, for an
+            // approval, asks the gateway for the status with the amount and currency of the order.
+            $magePayment = $mageOrder->getPayment();
+            $adoptedId   = null;
+            if (    $magePayment->getAdditionalInformation('paynet_unknown_result')
+                &&  (string) $magePayment->getLastTransId() === ''
+                &&  isset($callback['orderid']) && ctype_digit((string) $callback['orderid'])
+                &&  strlen((string) $callback['orderid']) <= 18)
+            {
+                $adoptedId = (string) $callback['orderid'];
+                $paynetTransaction->getPayment()->setPaynetId($adoptedId);
+            }
 
             try
             {
@@ -392,6 +464,13 @@ extends         Mage_Payment_Model_Method_Abstract
                 }
             }
 
+            // The checked payment id becomes the id of the payment of the order
+            if ($adoptedId !== null)
+            {
+                $magePayment->setLastTransId($adoptedId)->setAdditionalInformation('paynet_order_id', $adoptedId)->save();
+                $mageOrder->addStatusHistoryComment('PaynetEasy: payment id ' . $adoptedId . ' taken from the gateway notification');
+            }
+
             if ($paynetTransaction->isApproved())
             {
                 $this->completeOrder($mageOrder);
@@ -407,6 +486,69 @@ extends         Mage_Payment_Model_Method_Abstract
         }
 
         return $callbackResponse;
+    }
+
+    /**
+     * A signed approval came for a cancelled order that had a payment (or a card sale without
+     * an answer): the payment was made. The order is not changed (it is cancelled, its stock
+     * is released); the merchant gets a private note and a log line, once for the order.
+     *
+     * @param       MageOrder       $mageOrder          Magento order
+     * @param       array           $callback           Request fields
+     */
+    protected function noteLateApproval(MageOrder $mageOrder, array $callback)
+    {
+        $magePayment = $mageOrder->getPayment();
+
+        if (    $mageOrder->getState() !== MageOrder::STATE_CANCELED
+            ||  !isset($callback['status']) || $callback['status'] !== PaynetTransaction::STATUS_APPROVED
+            ||  $magePayment->getAdditionalInformation('paynet_late_approval_noted')
+            ||  !(   $magePayment->getAdditionalInformation('paynet_unknown_result')
+                  || (string) $magePayment->getLastTransId() !== ''))
+        {
+            return;
+        }
+
+        // Only a request signed with the key of the shop is noted
+        try
+        {
+            $response = new CallbackResponse($callback);
+            $key      = $this->getPaynetTransaction($mageOrder)->getQueryConfig()->getSigningKey();
+            $expected = sha1($response->getStatus() . $response->getPaymentPaynetId() . $response->getPaymentClientId() . $key);
+
+            if (    (string) $response->getPaymentClientId() !== (string) $mageOrder->getIncrementId()
+                ||  !hash_equals($expected, (string) $response->getControlCode()))
+            {
+                return;
+            }
+        }
+        catch (Exception $e)
+        {
+            return;
+        }
+
+        $magePayment->setAdditionalInformation('paynet_late_approval_noted', 1)->save();
+        $mageOrder->addStatusHistoryComment(
+            'PaynetEasy: an approval of the payment came for this cancelled order. '
+            . 'Check the payment in the PaynetEasy merchant interface: it may need a refund or the order a restore.'
+        )->save();
+        Mage::log("PaynetEasy: an approval came for the cancelled order '" . $mageOrder->getIncrementId() . "'", Zend_Log::ERR, 'exception.log', true);
+    }
+
+    /**
+     * True if the order still waits for its payment: a failure of a request for it says nothing
+     * about the payment
+     *
+     * @param       string      $orderId        Order ID
+     *
+     * @return      bool
+     */
+    public function isPendingPayment($orderId)
+    {
+        $mageOrder = $this->getMageOrder($orderId);
+
+        return $mageOrder && $mageOrder->getId() && $mageOrder->getPayment()->getMethod() == $this->_code
+            && $mageOrder->getState() == MageOrder::STATE_PENDING_PAYMENT;
     }
 
     /**

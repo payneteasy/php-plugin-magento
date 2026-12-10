@@ -4,24 +4,26 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "08a5753e819ddb99dcc6300312f03d7f",
+    "content-hash": "6b661d8d51065a6d57ffa88313a8e2b4",
     "packages": [
         {
             "name": "payneteasy/php-library-payneteasy-api",
-            "version": "v1.1.6",
+            "version": "v1.1.9",
             "source": {
                 "type": "git",
                 "url": "https://github.com/payneteasy/php-library-payneteasy-api.git",
-                "reference": "286baaaaf391770f9270f3f72d91ad631011a45e"
+                "reference": "6b122a289c7ec17df0dcb52072164e9aff42b9ce"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/payneteasy/php-library-payneteasy-api/zipball/286baaaaf391770f9270f3f72d91ad631011a45e",
-                "reference": "286baaaaf391770f9270f3f72d91ad631011a45e",
+                "url": "https://api.github.com/repos/payneteasy/php-library-payneteasy-api/zipball/6b122a289c7ec17df0dcb52072164e9aff42b9ce",
+                "reference": "6b122a289c7ec17df0dcb52072164e9aff42b9ce",
                 "shasum": ""
             },
             "require": {
                 "ext-curl": "*",
+                "ext-filter": "*",
+                "ext-pcre": "*",
                 "php": ">=7.1.0"
             },
             "require-dev": {
@@ -68,10 +70,10 @@
                 "payneteasy"
             ],
             "support": {
-                "source": "https://github.com/payneteasy/php-library-payneteasy-api/tree/v1.1.6",
+                "source": "https://github.com/payneteasy/php-library-payneteasy-api/tree/v1.1.9",
                 "issues": "https://github.com/payneteasy/php-library-payneteasy-api/issues"
             },
-            "time": "2026-12-02T16:38:55+00:00"
+            "time": "2026-12-09T12:57:54+00:00"
         }
     ],
     "packages-dev": [],

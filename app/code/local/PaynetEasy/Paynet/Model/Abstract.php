@@ -536,6 +536,93 @@ extends         Mage_Payment_Model_Method_Abstract
     }
 
     /**
+     * True if the request carries the gateway signature for the order: the status, the payment
+     * id and the order id are signed with the key of the shop, and the payment id is the payment
+     * of the order (a card sale without an answer has no id yet). A request without it is not
+     * from the gateway.
+     *
+     * @param       string      $orderId        Order ID of the request
+     * @param       array       $callback       Request fields
+     *
+     * @return      bool
+     */
+    public function isSignedRequest($orderId, array $callback)
+    {
+        try
+        {
+            $mageOrder = $this->getMageOrder($orderId);
+            if (!$mageOrder || !$mageOrder->getId() || $mageOrder->getPayment()->getMethod() != $this->_code)
+            {
+                return false;
+            }
+
+            $response = new CallbackResponse(array_filter($callback, 'is_scalar'));
+            // The key of the settings: building the transaction would load the quote (direct sale)
+            $key      = (string) Mage::helper('paynet')->decryptMerchantKey($this->getConfigData('merchant_key'));
+            $control  = (string) $response->getControlCode();
+
+            if (    $key === '' || $control === ''
+                ||  (string) $response->getPaymentClientId() !== (string) $mageOrder->getIncrementId()
+                ||  !hash_equals(sha1($response->getStatus() . $response->getPaymentPaynetId() .
+                                      $response->getPaymentClientId() . $key), $control))
+            {
+                return false;
+            }
+
+            // The signed ids are joined without a separator: the payment must be the one of the order
+            $magePayment = $mageOrder->getPayment();
+            $stored      = (string) $magePayment->getLastTransId();
+            if ($stored === '')
+            {
+                $stored = (string) $magePayment->getAdditionalInformation('paynet_order_id');
+            }
+
+            return $stored !== ''
+                ? $stored === (string) $response->getPaymentPaynetId()
+                : (bool) $magePayment->getAdditionalInformation('paynet_unknown_result');
+        }
+        catch (Exception $e)
+        {
+            // The database can not be read now: the request may be a genuine notification that
+            // must come again (a forged one gets the same answer and changes nothing)
+            return $e instanceof PDOException || $e instanceof Zend_Db_Exception;
+        }
+    }
+
+    /**
+     * True if a signed request could not be processed now and the result may still come: the
+     * order lock is busy, the status request failed, the gateway does not confirm the approval
+     * yet or the shop failed (database). Data that do not match the payment are final.
+     *
+     * @param       Exception       $e
+     *
+     * @return      bool
+     */
+    public static function isTemporaryFailure(Exception $e)
+    {
+        if ($e->getCode() === self::LOCK_ERROR_CODE || $e instanceof PDOException || $e instanceof Zend_Db_Exception)
+        {
+            return true;
+        }
+
+        if (!$e instanceof ValidationException)
+        {
+            // Not a check of the data: a failure of the shop or of the request
+            return !$e instanceof ResponseException && !$e instanceof RuntimeException && !$e instanceof InvalidArgumentException;
+        }
+
+        // The status request did not go through
+        if ($e->getPrevious() !== null)
+        {
+            return true;
+        }
+
+        // The gateway does not report the payment as approved yet. An error answer to the status
+        // request lists all fields, the status among them: it is temporary too.
+        return (bool) preg_match('/not confirmed by the gateway: (.*, )?status(,|$)/', $e->getMessage());
+    }
+
+    /**
      * True if the order still waits for its payment: a failure of a request for it says nothing
      * about the payment
      *

@@ -159,7 +159,10 @@ extends         Mage_Core_Controller_Front_Action
 
             if ($isServerCallback)
             {
-                return $this->answerServerCallback(false);
+                // A signed notification that could not be processed now: the gateway sends it again
+                $retry = PaynetEasy_Paynet_Model_Abstract::isTemporaryFailure($e)
+                      && $this->getModel()->isSignedRequest($orderId, $callback);
+                return $this->answerServerCallback(false, $retry);
             }
 
             // Another request processes the order (it may be the notification of an approved
@@ -193,15 +196,22 @@ extends         Mage_Core_Controller_Front_Action
      * Answers the gateway's server callback with a short text, without a redirect
      *
      * @param       bool        $processed      True if the notification was processed
+     * @param       bool        $retry          The notification could not be processed now: 503, the gateway sends it again
      */
-    protected function answerServerCallback($processed)
+    protected function answerServerCallback($processed, $retry = false)
     {
-        $this
-            ->getResponse()
-            ->setHttpResponseCode($processed ? 200 : 400)
+        $response = $this->getResponse();
+
+        $response
+            ->setHttpResponseCode($processed ? 200 : ($retry ? 503 : 400))
             ->setHeader('Content-Type', 'text/plain', true)
-            ->setBody($processed ? 'OK' : 'ERROR')
+            ->setBody($processed ? 'OK' : ($retry ? 'RETRY' : 'ERROR'))
         ;
+
+        if (!$processed && $retry)
+        {
+            $response->setHeader('Retry-After', '60', true);
+        }
     }
 
     /**

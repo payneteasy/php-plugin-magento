@@ -302,6 +302,15 @@ extends         Mage_Payment_Model_Method_Abstract
     {
         $mageOrder          = $this->getMageOrder($orderId);
         $this->assertOwnOrder($mageOrder, $orderId);
+
+        // A card sale without an answer has no payment id to ask about: it is looked up by the order number
+        // Read again after the lookup: it, or a notification meanwhile, may have brought the payment id
+        if ((string) $mageOrder->getPayment()->getLastTransId() === '')
+        {
+            $this->lookupLostSale($orderId);
+            $mageOrder      = $this->getMageOrder($orderId);
+        }
+
         $paynetTransaction  = $this->getPaynetTransaction($mageOrder);
 
         // An error (network, gateway) says nothing about the payment: the order is not cancelled.
@@ -378,6 +387,129 @@ extends         Mage_Payment_Model_Method_Abstract
         }
 
         return $response;
+    }
+
+    /**
+     * A card sale of the order without an answer (marked, no payment id): the gateway is asked for
+     * the sale by the order number (a status request without the payment id). A sale of this order,
+     * of the order total and currency, a sale operation created around the time of the mark, becomes
+     * the payment of the order (TRUE): its status is asked as usual then. Any other answer changes
+     * nothing (FALSE): the order waits as before.
+     *
+     * @param       string|int  $orderId        Order increment ID
+     *
+     * @return      bool
+     */
+    public function lookupLostSale($orderId)
+    {
+        $mageOrder   = $this->getMageOrder($orderId);
+        if (!$mageOrder || !$mageOrder->getId() || $mageOrder->getPayment()->getMethod() != $this->_code)
+        {
+            return false;
+        }
+
+        $magePayment = $mageOrder->getPayment();
+        $since       = (int) $magePayment->getAdditionalInformation('paynet_unknown_result');
+        if (    $since <= 0
+            ||  (string) $magePayment->getLastTransId() !== ''
+            ||  $mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT)
+        {
+            return false;
+        }
+
+        $orderId     = (string) $mageOrder->getIncrementId();
+        $config      = $this->getPaynetTransaction($mageOrder)->getQueryConfig();
+
+        try
+        {
+            $request = new \PaynetEasy\PaynetEasyApi\Transport\Request(array
+            (
+                'login'          => $config->getLogin(),
+                'client_orderid' => $orderId,
+            ));
+            $request
+                ->setApiMethod('status')
+                ->setEndPoint($config->getEndPoint())
+                ->setEndPointGroup($config->getEndPointGroup())
+                ->setGatewayUrl($config->getGatewayUrl())
+                ->setSignature(sha1($config->getLogin() . $orderId . $config->getSigningKey()));
+
+            $answer  = $this->getPaymentProcessor()->makeRequest($request);
+        }
+        catch (Exception $e)
+        {
+            Mage::log("Order '{$orderId}': the sale was not looked up by the order number (" . get_class($e) . ')', Zend_Log::ERR);
+            return false;
+        }
+
+        $field = function ($name) use ($answer)
+        {
+            return isset($answer[$name]) && is_scalar($answer[$name]) ? trim((string) $answer[$name]) : '';
+        };
+        $paynetId = $field('paynet-order-id');
+
+        if ($field('type') !== 'status-response' || $field('merchant-order-id') !== $orderId || !preg_match('/^[1-9][0-9]{0,18}$/', $paynetId))
+        {
+            if ($field('merchant-order-id') === $orderId && !($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND'))
+            {
+                // Only the code of the answer goes to the log
+                Mage::log("Order '{$orderId}': the sale was not found by the order number: "
+                    . (preg_match('/^[a-z-]{1,20}$/', $field('status')) ? $field('status') : '?') . ' '
+                    . (preg_match('/^[A-Z_]{1,64}$/', $field('error-message')) ? $field('error-message') : ''), Zend_Log::ERR);
+            }
+            return false;
+        }
+
+        // The same order number may belong to another shop on the endpoint or to an old database:
+        // only the sale of the order total and currency, created around the time of the mark, is
+        // taken (the gateway gives the time with its zone)
+        $created = strtotime($field('transaction-date'));
+        if (    strtolower($field('transaction-type')) !== 'sale' || !is_numeric($field('amount'))
+            ||  round((float) $field('amount') * 100) != round(round((float) $mageOrder->getGrandTotal(), 2) * 100)
+            ||  strtoupper($field('currency')) !== strtoupper(trim((string) $mageOrder->getOrderCurrencyCode()))
+            ||  !$created || $created < $since - 600 || $created > $since + 3600)
+        {
+            Mage::log("Order '{$orderId}': the payment {$paynetId} found by the order number is not the sale of this order (operation, amount, currency or time), not attached", Zend_Log::ERR);
+            return false;
+        }
+
+        if (!$this->lockOrder($mageOrder))
+        {
+            return false;
+        }
+
+        try
+        {
+            // Read again: a notification may have brought the payment id meanwhile
+            $mageOrder   = $this->getMageOrder($orderId);
+            $magePayment = $mageOrder->getPayment();
+            if (    (string) $magePayment->getLastTransId() !== ''
+                ||  !$magePayment->getAdditionalInformation('paynet_unknown_result')
+                ||  $mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT)
+            {
+                return false;
+            }
+
+            $magePayment->unsAdditionalInformation('paynet_unknown_result');
+            $magePayment->setAdditionalInformation('paynet_order_id', $paynetId);
+            $magePayment->setLastTransId($paynetId);
+            $magePayment->setTransactionId($paynetId);
+            $magePayment
+                ->addTransaction(MageTransaction::TYPE_PAYMENT)
+                ->setIsPending(true)
+                ->setIsClosed(false)
+                ->save();
+            $magePayment->save();
+            $mageOrder->addStatusHistoryComment('PaynetEasy: the card payment ' . $paynetId
+                . ', whose request got no answer, was found in the gateway and attached to the order');
+            $mageOrder->save();
+        }
+        finally
+        {
+            $this->unlockOrder($mageOrder);
+        }
+
+        return true;
     }
 
     /**

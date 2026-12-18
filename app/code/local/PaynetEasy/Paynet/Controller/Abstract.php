@@ -51,6 +51,32 @@ extends         Mage_Core_Controller_Front_Action
             // data to correct (the request did not leave), or a technical error
             if ($this->getModel()->isResultUnknown())
             {
+                // The gateway may already have the sale: found by the order number, it is
+                // shown on the status page like any other payment
+                try
+                {
+                    $found = $this->getModel()->lookupLostSale($orderId);
+                }
+                catch (Exception $lookupError)
+                {
+                    Mage::log("Order '{$orderId}': the sale was not looked up by the order number: "
+                        . PaynetEasy_Paynet_Model_Abstract::safeErrorText($lookupError), Zend_Log::ERR);
+                    $found = false;
+                }
+
+                // A notification may have brought the payment id meanwhile: its result is shown too
+                if (!$found)
+                {
+                    $order = Mage::getModel('sales/order')->loadByIncrementId($orderId);
+                    $found = $order && $order->getId() && (string) $order->getPayment()->getLastTransId() !== '';
+                }
+
+                if ($found)
+                {
+                    return $this->getResponse()->setRedirect(Mage::getUrl("paynet/{$this->getModelCode()}/status",
+                                                             array('_secure' => true, 'order_id' => $orderId)));
+                }
+
                 return $this->errorRedirect('payment_unknown');
             }
             if ($e instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException)

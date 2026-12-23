@@ -167,19 +167,13 @@ extends PaynetEasy_Paynet_Model_Abstract
     }
 
     /**
-     * Get PaynetEasy payment transaction object by Magento order object
+     * {@inheritdoc}
      *
-     * @param       MageOrder       $mageOrder          Magento order
-     * @param       string          $redirectUrl        Url for final payment processing
-     *
-     * @return      PaynetEasy\PaynetEasyApi\PaymentData\PaymentTransaction     PaynetEasy payment transaction
+     * The card data of the checkout session goes only to the sale request: the status request,
+     * the lookup by the order number and the notification of the order do not take it.
      */
-    protected function getPaynetTransaction(MageOrder $mageOrder, $redirectUrl = null)
+    protected function addSaleData(\PaynetEasy\PaynetEasyApi\PaymentData\PaymentTransaction $paynetTransaction, MageOrder $mageOrder)
     {
-        $paynetTransaction = parent::getPaynetTransaction($mageOrder, $redirectUrl);
-
         $this->addCreditCardData($paynetTransaction, $mageOrder);
-
-        return $paynetTransaction;
     }
 }

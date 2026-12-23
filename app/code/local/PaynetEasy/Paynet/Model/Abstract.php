@@ -108,6 +108,11 @@ extends         Mage_Payment_Model_Method_Abstract
     const LOCK_ERROR_CODE               = 423;
 
     /**
+     * Code of the exception for a processing failure that may pass (the notification comes again)
+     */
+    const TEMPORARY_ERROR_CODE          = 503;
+
+    /**
      * Gateway fields kept in the order transaction (see getGatewayDetails())
      */
     const RAW_DETAILS_FIELDS            = array
@@ -182,6 +187,20 @@ extends         Mage_Payment_Model_Method_Abstract
     protected $resultUnknown = false;
 
     /**
+     * Orders (increment IDs) blocked by blockAutoAttach() in this request
+     *
+     * @var array
+     */
+    protected $autoAttachBlockedOrders = array();
+
+    /**
+     * True while the gateway's server notification (callback=1) is processed
+     *
+     * @var bool
+     */
+    protected $serverCallback = false;
+
+    /**
      * @return      bool
      */
     public function isResultUnknown()
@@ -196,7 +215,7 @@ extends         Mage_Payment_Model_Method_Abstract
      * - redirected to the Response::getRedirectUrl() (for *-form queries)
      * - payment status must be updated (for other queries)
      *
-     * @param       integer                         $orderId                Order ID
+     * @param       string|int                      $orderId                Order increment ID
      * @param       string                          $callbackUrl            Url for final payment processing
      *
      * @return      \PaynetEasy\PaynetEasyApi\Transport\Response            Gateway response object
@@ -212,6 +231,8 @@ extends         Mage_Payment_Model_Method_Abstract
         try
         {
             $paynetTransaction = $this->getPaynetTransaction($mageOrder, $callbackUrl);
+            // Card data is taken from the session for the sale request only
+            $this->addSaleData($paynetTransaction, $mageOrder);
 
             // A card sale is marked before its request leaves: if this request is killed (a time
             // limit of the web server, a fatal error) while the gateway approves the payment, the
@@ -271,19 +292,238 @@ extends         Mage_Payment_Model_Method_Abstract
             throw $e;
         }
 
-        // The sale has a payment id: it is not unknown any more
-        $magePayment->unsAdditionalInformation('paynet_unknown_result');
-        $magePayment->setTransactionId($paynetTransaction->getPayment()->getPaynetId());
-        $magePayment
-            ->addTransaction(MageTransaction::TYPE_PAYMENT)
-            ->setIsPending(true)
-            ->setIsClosed(false)
-            ->save();
+        $paynetId = (string) $paynetTransaction->getPayment()->getPaynetId();
 
-        $mageOrder->save();
-        $magePayment->save();
+        // The id of the answer is checked before anything is saved with it. An id that is not a
+        // payment id: the "no answer" mark stays, no transaction is created, no payment is attached
+        // to the order automatically (a lookup by the order number could find another payment),
+        // and the merchant checks the payment.
+        if (!self::isPaynetId($paynetId))
+        {
+            $this->resultUnknown = true;
+            Mage::log("Order '{$orderId}': the gateway answered the sale without a valid payment id", Zend_Log::ERR, null, true);
+
+            $this->blockAutoAttach($mageOrder);
+
+            $shownId = substr((string) preg_replace('/[^0-9A-Za-z_-]+/', '', $paynetId), 0, 32);
+            $this->addPrivateNote($mageOrder, 'PaynetEasy: the gateway answered the card payment request with '
+                . ($shownId !== '' ? "the id '" . $shownId . "', which is not a valid payment id" : 'no payment id')
+                . '. No payment is attached to this order automatically. Check the payment in the PaynetEasy'
+                . ' merchant interface before any action with the order.');
+
+            throw new RuntimeException('The gateway answered the sale without a valid payment id');
+        }
+
+        try
+        {
+            // The sale has a payment id: it is not unknown any more
+            $magePayment->unsAdditionalInformation('paynet_unknown_result');
+            $magePayment->setTransactionId($paynetId);
+            $magePayment
+                ->addTransaction(MageTransaction::TYPE_PAYMENT)
+                ->setIsPending(true)
+                ->setIsClosed(false)
+                ->save();
+
+            $mageOrder->save();
+            $magePayment->save();
+        }
+        catch (\Throwable $caught)
+        {
+            // The gateway has the sale, the order was not updated with it: the payment may be made,
+            // the order is not cancelled and the merchant checks the payment
+            $this->resultUnknown = true;
+            Mage::log("Order '{$orderId}': the started payment was not saved with the order: " . self::safeErrorText($caught), Zend_Log::ERR, null, true);
+
+            // The id is valid (checked above)
+            $this->keepStartedPaymentId($mageOrder, $paynetId);
+
+            $this->addPrivateNote($mageOrder, 'PaynetEasy: the payment ' . $paynetId
+                . ' was started in the gateway, but the order was not updated with it. Check the payment'
+                . ' in the PaynetEasy merchant interface before any action with the order.');
+
+            throw $caught instanceof Exception ? $caught : new RuntimeException('Unexpected error: ' . get_class($caught));
+        }
 
         return $response;
+    }
+
+    /**
+     * Keeps the payment id the gateway gave for the sale when the order could not be saved with it:
+     * in the payment of the order read again (its other data, the "no answer" mark among them,
+     * stay as saved) and, in case the database fails, in the checkout session. The lookup by the
+     * order number then takes only the sale with this id.
+     *
+     * @param       MageOrder       $mageOrder          Magento order
+     * @param       string          $paynetId           Payment id from the gateway
+     */
+    protected function keepStartedPaymentId(MageOrder $mageOrder, $paynetId)
+    {
+        try
+        {
+            Mage::getSingleton('checkout/session')->setPaynetEasyStartedPayment(array
+            (
+                'order' => (string) $mageOrder->getIncrementId(),
+                'id'    => (string) $paynetId,
+            ));
+        }
+        catch (\Throwable $e)
+        {
+            Mage::log("Order '" . $mageOrder->getIncrementId() . "': the payment id was not kept in the session: " . self::safeErrorText($e), Zend_Log::ERR, null, true);
+        }
+
+        try
+        {
+            $payment = Mage::getModel('sales/order_payment')->load($mageOrder->getPayment()->getId());
+            if ($payment->getId() && (string) $payment->getLastTransId() === '')
+            {
+                $payment->setAdditionalInformation('paynet_order_id', (string) $paynetId)->save();
+            }
+        }
+        catch (\Throwable $e)
+        {
+            Mage::log("Order '" . $mageOrder->getIncrementId() . "': the payment id was not kept with the payment: " . self::safeErrorText($e), Zend_Log::ERR, null, true);
+        }
+    }
+
+    /**
+     * Blocks the automatic attachment of a payment to the order (the lookup by the order number,
+     * a payment id taken from a notification): the sale answer had no valid payment id. Kept in
+     * the payment of the order read again (its other data stay as saved) and in the checkout
+     * session in case the database fails.
+     *
+     * @param       MageOrder       $mageOrder          Magento order
+     */
+    protected function blockAutoAttach(MageOrder $mageOrder)
+    {
+        // For the rest of this request too, whatever could be saved
+        $this->autoAttachBlockedOrders[(string) $mageOrder->getIncrementId()] = true;
+
+        try
+        {
+            Mage::getSingleton('checkout/session')->setPaynetEasyNoAutoAttach((string) $mageOrder->getIncrementId());
+        }
+        catch (\Throwable $e)
+        {
+            Mage::log("Order '" . $mageOrder->getIncrementId() . "': the block of the automatic attachment was not kept in the session: " . self::safeErrorText($e), Zend_Log::ERR, null, true);
+        }
+
+        try
+        {
+            $payment = Mage::getModel('sales/order_payment')->load($mageOrder->getPayment()->getId());
+            if ($payment->getId())
+            {
+                $payment->setAdditionalInformation('paynet_no_auto_attach', 1)->save();
+            }
+        }
+        catch (\Throwable $e)
+        {
+            Mage::log("Order '" . $mageOrder->getIncrementId() . "': the block of the automatic attachment was not saved: " . self::safeErrorText($e), Zend_Log::ERR, null, true);
+        }
+    }
+
+    /**
+     * True if a payment must not be attached to the order automatically (see blockAutoAttach())
+     *
+     * @param       MageOrder       $mageOrder          Magento order
+     *
+     * @return      bool
+     */
+    protected function isAutoAttachBlocked(MageOrder $mageOrder)
+    {
+        if (    isset($this->autoAttachBlockedOrders[(string) $mageOrder->getIncrementId()])
+            ||  $mageOrder->getPayment()->getAdditionalInformation('paynet_no_auto_attach'))
+        {
+            return true;
+        }
+
+        try
+        {
+            return (string) Mage::getSingleton('checkout/session')->getPaynetEasyNoAutoAttach() === (string) $mageOrder->getIncrementId();
+        }
+        catch (\Throwable $e)
+        {
+            // The session can not be read. The gateway's notification is answered with 503 and
+            // comes again (a "blocked" answer would end it); a customer return takes nothing.
+            if ($this->serverCallback)
+            {
+                throw new RuntimeException('The checkout session can not be read: ' . self::safeErrorText($e), self::TEMPORARY_ERROR_CODE);
+            }
+
+            return true;
+        }
+    }
+
+    /**
+     * Marks the requests of this model as the gateway's server notification (callback=1)
+     *
+     * @param       bool        $serverCallback
+     *
+     * @return      $this
+     */
+    public function setServerCallback($serverCallback)
+    {
+        $this->serverCallback = (bool) $serverCallback;
+
+        return $this;
+    }
+
+    /**
+     * True for a payment id of the gateway: 1 to 19 digits without a leading zero. The same check
+     * for every path that takes an id (the sale answer, the lookup, a notification).
+     *
+     * @param       mixed       $paynetId
+     *
+     * @return      bool
+     */
+    public static function isPaynetId($paynetId)
+    {
+        return is_scalar($paynetId) && (bool) preg_match('/^[1-9][0-9]{0,18}$/D', (string) $paynetId);
+    }
+
+    /**
+     * The payment id the gateway gave for the sale of the order, kept by keepStartedPaymentId(),
+     * or an empty string
+     *
+     * @param       MageOrder       $mageOrder          Magento order
+     *
+     * @return      string
+     */
+    protected function getStartedPaymentId(MageOrder $mageOrder)
+    {
+        $known = (string) $mageOrder->getPayment()->getAdditionalInformation('paynet_order_id');
+        if ($known !== '')
+        {
+            return $known;
+        }
+
+        return $this->getSessionStartedPaymentId($mageOrder);
+    }
+
+    /**
+     * The payment id of the sale kept in the checkout session only (the payment of the order could
+     * not be saved with it), or an empty string. It only narrows what is attached: the session is
+     * never the only proof for attaching a payment.
+     *
+     * @param       MageOrder       $mageOrder          Magento order
+     *
+     * @return      string
+     */
+    protected function getSessionStartedPaymentId(MageOrder $mageOrder)
+    {
+        try
+        {
+            $kept = Mage::getSingleton('checkout/session')->getPaynetEasyStartedPayment();
+        }
+        catch (\Throwable $e)
+        {
+            return '';
+        }
+
+        return is_array($kept) && isset($kept['order'], $kept['id'])
+            && (string) $kept['order'] === (string) $mageOrder->getIncrementId()
+            ? (string) $kept['id']
+            : '';
     }
 
     /**
@@ -356,10 +596,11 @@ extends         Mage_Payment_Model_Method_Abstract
         }
 
         // The customer return, the callback and this page may come together:
-        // the order is changed by one of them only
+        // the order is changed by one of them only. While another request has the order,
+        // the result shown is the state of the order: a paid order, or the wait page.
         if (!$this->lockOrder($mageOrder))
         {
-            return $response;
+            return $this->waitOrStateResponse($orderId, $response);
         }
 
         try
@@ -369,7 +610,7 @@ extends         Mage_Payment_Model_Method_Abstract
 
             if ($mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT)
             {
-                return $response;
+                return $this->waitOrStateResponse($orderId, $response);
             }
 
             if ($paynetTransaction->isApproved())
@@ -396,6 +637,10 @@ extends         Mage_Payment_Model_Method_Abstract
      * the payment of the order (TRUE): its status is asked as usual then. Any other answer changes
      * nothing (FALSE): the order waits as before.
      *
+     * When the gateway gave the payment id of the sale but the order could not be saved with it
+     * (see keepStartedPaymentId()), the status of exactly this payment is asked instead, and only
+     * an answer that names this order and this payment id is attached.
+     *
      * @param       string|int  $orderId        Order increment ID
      *
      * @return      bool
@@ -410,7 +655,10 @@ extends         Mage_Payment_Model_Method_Abstract
 
         $magePayment = $mageOrder->getPayment();
         $since       = (int) $magePayment->getAdditionalInformation('paynet_unknown_result');
-        if (    $since <= 0
+        $knownId     = $this->getStartedPaymentId($mageOrder);
+        if (    ($since <= 0 && $knownId === '')
+            ||  ($knownId !== '' && !self::isPaynetId($knownId))
+            ||  $this->isAutoAttachBlocked($mageOrder)
             ||  (string) $magePayment->getLastTransId() !== ''
             ||  $mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT)
         {
@@ -418,27 +666,15 @@ extends         Mage_Payment_Model_Method_Abstract
         }
 
         $orderId     = (string) $mageOrder->getIncrementId();
-        $config      = $this->getPaynetTransaction($mageOrder)->getQueryConfig();
 
         try
         {
-            $request = new \PaynetEasy\PaynetEasyApi\Transport\Request(array
-            (
-                'login'          => $config->getLogin(),
-                'client_orderid' => $orderId,
-            ));
-            $request
-                ->setApiMethod('status')
-                ->setEndPoint($config->getEndPoint())
-                ->setEndPointGroup($config->getEndPointGroup())
-                ->setGatewayUrl($config->getGatewayUrl())
-                ->setSignature(sha1($config->getLogin() . $orderId . $config->getSigningKey()));
-
-            $answer  = $this->getPaymentProcessor()->makeRequest($request);
+            // The known payment id is asked by its id; otherwise the sale is asked by the order number
+            $answer  = $this->requestStatusAnswer($orderId, $knownId);
         }
-        catch (Exception $e)
+        catch (\Throwable $e)
         {
-            Mage::log("Order '{$orderId}': the sale was not looked up by the order number (" . get_class($e) . ')', Zend_Log::ERR);
+            Mage::log("Order '{$orderId}': the sale was not looked up by the order number (" . get_class($e) . ')', Zend_Log::ERR, null, true);
             return false;
         }
 
@@ -448,14 +684,14 @@ extends         Mage_Payment_Model_Method_Abstract
         };
         $paynetId = $field('paynet-order-id');
 
-        if ($field('type') !== 'status-response' || $field('merchant-order-id') !== $orderId || !preg_match('/^[1-9][0-9]{0,18}$/', $paynetId))
+        if ($field('type') !== 'status-response' || $field('merchant-order-id') !== $orderId || !self::isPaynetId($paynetId))
         {
             if ($field('merchant-order-id') === $orderId && !($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND'))
             {
                 // Only the code of the answer goes to the log
                 Mage::log("Order '{$orderId}': the sale was not found by the order number: "
                     . (preg_match('/^[a-z-]{1,20}$/', $field('status')) ? $field('status') : '?') . ' '
-                    . (preg_match('/^[A-Z_]{1,64}$/', $field('error-message')) ? $field('error-message') : ''), Zend_Log::ERR);
+                    . (preg_match('/^[A-Z_]{1,64}$/', $field('error-message')) ? $field('error-message') : ''), Zend_Log::ERR, null, true);
             }
             return false;
         }
@@ -464,12 +700,41 @@ extends         Mage_Payment_Model_Method_Abstract
         // only the sale of the order total and currency, created around the time of the mark, is
         // taken (the gateway gives the time with its zone)
         $created = strtotime($field('transaction-date'));
+        // When the gateway gave the payment id of the sale (the order was not saved with it), only
+        // the sale with exactly this id is taken; the time of the mark is not needed then
+        $timeOk  = $knownId !== '' || ($created && $created >= $since - 600 && $created <= $since + 3600);
         if (    strtolower($field('transaction-type')) !== 'sale' || !is_numeric($field('amount'))
             ||  round((float) $field('amount') * 100) != round(round((float) $mageOrder->getGrandTotal(), 2) * 100)
             ||  strtoupper($field('currency')) !== strtoupper(trim((string) $mageOrder->getOrderCurrencyCode()))
-            ||  !$created || $created < $since - 600 || $created > $since + 3600)
+            ||  !$timeOk
+            ||  ($knownId !== '' && $knownId !== $paynetId))
         {
-            Mage::log("Order '{$orderId}': the payment {$paynetId} found by the order number is not the sale of this order (operation, amount, currency or time), not attached", Zend_Log::ERR);
+            $reasons = array();
+            if ($knownId !== '' && $knownId !== $paynetId)
+            {
+                $reasons[] = 'not the payment id the gateway gave for the sale';
+            }
+            if (strtolower($field('transaction-type')) !== 'sale')
+            {
+                $reasons[] = 'not a sale';
+            }
+            if (    !is_numeric($field('amount'))
+                ||  round((float) $field('amount') * 100) != round(round((float) $mageOrder->getGrandTotal(), 2) * 100))
+            {
+                $reasons[] = 'another amount';
+            }
+            if (strtoupper($field('currency')) !== strtoupper(trim((string) $mageOrder->getOrderCurrencyCode())))
+            {
+                $reasons[] = 'another currency';
+            }
+            if (!$timeOk)
+            {
+                $reasons[] = 'created at another time';
+            }
+            $reason = implode(', ', $reasons);
+
+            Mage::log("Order '{$orderId}': the payment {$paynetId} found in the gateway is not the sale of this order ({$reason}), not attached", Zend_Log::ERR, null, true);
+            $this->noteUnmatchedSale($orderId, $paynetId, $reason);
             return false;
         }
 
@@ -483,9 +748,14 @@ extends         Mage_Payment_Model_Method_Abstract
             // Read again: a notification may have brought the payment id meanwhile
             $mageOrder   = $this->getMageOrder($orderId);
             $magePayment = $mageOrder->getPayment();
+            // The payment id the gateway gave for the sale may have been kept meanwhile: only
+            // the sale with exactly this id is attached
+            $lockedKnownId = $this->getStartedPaymentId($mageOrder);
             if (    (string) $magePayment->getLastTransId() !== ''
-                ||  !$magePayment->getAdditionalInformation('paynet_unknown_result')
-                ||  $mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT)
+                ||  !($magePayment->getAdditionalInformation('paynet_unknown_result') || $lockedKnownId !== '')
+                ||  $this->isAutoAttachBlocked($mageOrder)
+                ||  $mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT
+                ||  ($lockedKnownId !== '' && $lockedKnownId !== $paynetId))
             {
                 return false;
             }
@@ -500,8 +770,8 @@ extends         Mage_Payment_Model_Method_Abstract
                 ->setIsClosed(false)
                 ->save();
             $magePayment->save();
-            $mageOrder->addStatusHistoryComment('PaynetEasy: the card payment ' . $paynetId
-                . ', whose request got no answer, was found in the gateway and attached to the order');
+            $mageOrder->addStatusHistoryComment('PaynetEasy: the payment ' . $paynetId
+                . ', which the order was not saved with, was found in the gateway and attached to the order');
             $mageOrder->save();
         }
         finally
@@ -510,6 +780,160 @@ extends         Mage_Payment_Model_Method_Abstract
         }
 
         return true;
+    }
+
+    /**
+     * Asks the gateway for the status of a payment of the order: by the payment id, or, without it,
+     * by the order number. Only the settings of the shop are sent (no customer or card data).
+     *
+     * @param       string      $orderId        Order increment ID
+     * @param       string      $paynetId       Payment id, or an empty string
+     *
+     * @return      mixed                       The answer fields
+     */
+    protected function requestStatusAnswer($orderId, $paynetId = '')
+    {
+        $queryTransaction = new PaynetTransaction;
+        $this->addQueryConfigData($queryTransaction);
+        $config  = $queryTransaction->getQueryConfig();
+
+        $fields  = array
+        (
+            'login'          => $config->getLogin(),
+            'client_orderid' => (string) $orderId,
+        );
+        if ((string) $paynetId !== '')
+        {
+            $fields['orderid'] = (string) $paynetId;
+        }
+
+        $request = new \PaynetEasy\PaynetEasyApi\Transport\Request($fields);
+        $request
+            ->setApiMethod('status')
+            ->setEndPoint($config->getEndPoint())
+            ->setEndPointGroup($config->getEndPointGroup())
+            ->setGatewayUrl($config->getGatewayUrl())
+            ->setSignature(sha1($config->getLogin() . $orderId . $paynetId . $config->getSigningKey()));
+
+        return $this->getPaymentProcessor()->makeRequest($request);
+    }
+
+    /**
+     * Checks a payment id of a signed notification before it becomes the payment of an order that
+     * has none recorded (a card sale without an answer): the gateway is asked for the status of
+     * exactly this id, and the answer must name this order and this id and be a sale of the order
+     * amount and currency.
+     *
+     * @param       MageOrder       $mageOrder          Magento order
+     * @param       string          $paynetId           Payment id of the notification
+     *
+     * @return      string                              Why it is not the sale of the order, or an empty string
+     *
+     * @throws      RuntimeException                    With TEMPORARY_ERROR_CODE: the status can not be read now
+     */
+    protected function checkNotifiedSale(MageOrder $mageOrder, $paynetId)
+    {
+        $orderId = (string) $mageOrder->getIncrementId();
+
+        try
+        {
+            $answer = $this->requestStatusAnswer($orderId, $paynetId);
+        }
+        catch (\Throwable $e)
+        {
+            throw new RuntimeException('The status of the notified payment can not be read: ' . get_class($e), self::TEMPORARY_ERROR_CODE);
+        }
+
+        $field = function ($name) use ($answer)
+        {
+            return isset($answer[$name]) && is_scalar($answer[$name]) ? trim((string) $answer[$name]) : '';
+        };
+
+        // An answer that is not the status of the payment (an error answer): it can not be read now
+        if ($field('type') !== 'status-response')
+        {
+            throw new RuntimeException('The status of the notified payment can not be read', self::TEMPORARY_ERROR_CODE);
+        }
+
+        $reasons = array();
+        if ($field('merchant-order-id') !== $orderId || $field('paynet-order-id') !== (string) $paynetId)
+        {
+            $reasons[] = 'another order or payment id';
+        }
+        if (strtolower($field('transaction-type')) !== 'sale')
+        {
+            $reasons[] = 'not a sale';
+        }
+        if (    !is_numeric($field('amount'))
+            ||  round((float) $field('amount') * 100) != round(round((float) $mageOrder->getGrandTotal(), 2) * 100))
+        {
+            $reasons[] = 'another amount';
+        }
+        if (strtoupper($field('currency')) !== strtoupper(trim((string) $mageOrder->getOrderCurrencyCode())))
+        {
+            $reasons[] = 'another currency';
+        }
+
+        return implode(', ', $reasons);
+    }
+
+    /**
+     * A sale found by the order number that is not the sale of this order: it is not attached, the
+     * merchant gets one private note for this payment id (the customer is not notified).
+     *
+     * @param       string      $orderId        Order increment ID
+     * @param       string      $paynetId       ID of the payment found
+     * @param       string      $reason         Why it is not the sale of the order
+     */
+    protected function noteUnmatchedSale($orderId, $paynetId, $reason)
+    {
+        try
+        {
+            $mageOrder = $this->getMageOrder($orderId);
+            if (!$mageOrder || !$mageOrder->getId() || !$this->lockOrder($mageOrder))
+            {
+                return;
+            }
+        }
+        catch (\Throwable $e)
+        {
+            Mage::log("Order '{$orderId}': the found payment {$paynetId} was not noted: " . self::safeErrorText($e), Zend_Log::ERR, null, true);
+            return;
+        }
+
+        try
+        {
+            // Read again under the lock: the payment of the order is saved with the note mark
+            $mageOrder   = $this->getMageOrder($orderId);
+            $magePayment = $mageOrder->getPayment();
+            $noted       = (string) $magePayment->getAdditionalInformation('paynet_unmatched_noted');
+            // The note names the payment id: a note saved earlier whose mark was not saved is found
+            // in the history of the order, so the note is written once
+            $marker      = 'The gateway has the payment ' . $paynetId . ' with this order number';
+            if (    $mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT
+                ||  (string) $magePayment->getLastTransId() !== ''
+                ||  in_array($paynetId, explode(',', $noted), true)
+                ||  $this->hasHistoryNote($mageOrder, $marker))
+            {
+                return;
+            }
+
+            // The mark is saved only after the note: a note that failed is written next time
+            if ($this->addPrivateNote($mageOrder, 'PaynetEasy: the card payment of this order got no answer. ' . $marker
+                . ', but it is not the sale of this order (' . $reason . '): it was not attached.'
+                . ' Check the payments in the PaynetEasy merchant interface before any action with the order.'))
+            {
+                $magePayment->setAdditionalInformation('paynet_unmatched_noted', ltrim($noted . ',' . $paynetId, ','))->save();
+            }
+        }
+        catch (\Throwable $e)
+        {
+            Mage::log("Order '{$orderId}': the found payment {$paynetId} was not noted: " . self::safeErrorText($e), Zend_Log::ERR, null, true);
+        }
+        finally
+        {
+            $this->unlockOrder($mageOrder);
+        }
     }
 
     /**
@@ -531,11 +955,32 @@ extends         Mage_Payment_Model_Method_Abstract
 
         $this->assertOwnOrder($mageOrder, $orderId);
 
+        // A key that can not be read now is a temporary failure, not a signature mismatch
+        $this->getMerchantKey();
+
+        // The type of the notification is read here: the library replaces it for the check. A
+        // refund, a chargeback or any other operation than the sale does not change the order:
+        // the merchant gets a note. The customer sees the paid page or "result not known".
+        $type = isset($callback['type']) ? strtolower(trim((string) $callback['type'])) : '';
+        if ($type !== '' && $type !== 'sale')
+        {
+            $this->noteOtherOperation($mageOrder, $callback, $type);
+
+            return $this->isOrderFullyPaid($mageOrder)
+                ? $this->orderStateResponse($mageOrder)
+                : new CallbackResponse(array('status' => PaynetTransaction::STATUS_PROCESSING));
+        }
+
         // Only an order waiting for payment changes its state. For any other order the
         // result shown is the state of the order, never the status field of the request.
         if ($mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT)
         {
-            $this->noteLateApproval($mageOrder, $callback);
+            // A signed approval of a cancelled order: the payment may need the merchant, the
+            // customer is not told that it failed
+            if ($this->noteLateApproval($mageOrder, $callback))
+            {
+                return new CallbackResponse(array('status' => PaynetTransaction::STATUS_PROCESSING));
+            }
 
             return $this->orderStateResponse($mageOrder);
         }
@@ -565,14 +1010,66 @@ extends         Mage_Payment_Model_Method_Abstract
             // A card sale that got no answer has no payment id: the id of a signed notification is
             // taken for the check. The library checks the signature (it covers the id) and, for an
             // approval, asks the gateway for the status with the amount and currency of the order.
+            // The payment id the gateway gave for the sale, kept when the order could not be saved
+            // with it: only a notification of exactly this payment is taken then.
+            //
+            // Only what is saved with the payment of the order allows the attachment: the payment id
+            // of the sale (paynet_order_id) is the only id taken; without it, the "no answer" mark
+            // allows only an id whose status the gateway confirms for this order, amount and
+            // currency. The checkout session only narrows it, and a blocked order takes no id.
             $magePayment = $mageOrder->getPayment();
             $adoptedId   = null;
-            if (    $magePayment->getAdditionalInformation('paynet_unknown_result')
-                &&  (string) $magePayment->getLastTransId() === ''
-                &&  isset($callback['orderid']) && ctype_digit((string) $callback['orderid'])
-                &&  strlen((string) $callback['orderid']) <= 18)
+            $knownId     = (string) $magePayment->getAdditionalInformation('paynet_order_id');
+            $sessionId   = $this->getSessionStartedPaymentId($mageOrder);
+            if (    (string) $magePayment->getLastTransId() === ''
+                &&  ($magePayment->getAdditionalInformation('paynet_unknown_result') || $knownId !== ''))
             {
-                $adoptedId = (string) $callback['orderid'];
+                // A request without the gateway signature changes nothing and gets no note
+                if (!$this->hasGatewaySignature($mageOrder, $callback))
+                {
+                    throw new ValidationException('Invalid control code');
+                }
+
+                $notifiedId = isset($callback['orderid']) && self::isPaynetId($callback['orderid']) ? (string) $callback['orderid'] : '';
+                $reason     = '';
+
+                if ($this->isAutoAttachBlocked($mageOrder))
+                {
+                    $reason = 'no payment is attached to this order automatically';
+                }
+                elseif ($notifiedId === '')
+                {
+                    $reason = 'the notification has no valid payment id';
+                }
+                elseif (    ($knownId !== '' && $knownId !== $notifiedId)
+                        ||  ($sessionId !== '' && $sessionId !== $notifiedId))
+                {
+                    $reason = 'not the payment id the gateway gave for the sale';
+                }
+                elseif ($knownId === '')
+                {
+                    $reason = $this->checkNotifiedSale($mageOrder, $notifiedId);
+                }
+
+                if ($reason !== '')
+                {
+                    // Left for the merchant: one private note per payment id and status
+                    $status = isset($callback['status']) && preg_match('/^[a-z-]{1,20}$/', (string) $callback['status']) ? (string) $callback['status'] : '?';
+                    $shown  = $notifiedId !== '' ? $notifiedId : '?';
+                    $marker = 'A notification of the payment ' . $shown . ' (status ' . $status . ') came for this order';
+                    if (!$this->hasHistoryNote($mageOrder, $marker) && !$this->addPrivateNote($mageOrder, 'PaynetEasy: ' . $marker
+                        . ', but it is not attached (' . $reason . '). Check the payment in the PaynetEasy merchant interface'
+                        . ' before any action with the order.'))
+                    {
+                        throw new RuntimeException('The notification was not noted', self::TEMPORARY_ERROR_CODE);
+                    }
+
+                    Mage::log("Order '{$orderId}': the notified payment {$shown} is not attached ({$reason})", Zend_Log::ERR, null, true);
+
+                    return new CallbackResponse(array('status' => PaynetTransaction::STATUS_PROCESSING));
+                }
+
+                $adoptedId = $notifiedId;
                 $paynetTransaction->getPayment()->setPaynetId($adoptedId);
             }
 
@@ -627,6 +1124,8 @@ extends         Mage_Payment_Model_Method_Abstract
      *
      * @param       MageOrder       $mageOrder          Magento order
      * @param       array           $callback           Request fields
+     *
+     * @return      bool                                True for a signed approval of this cancelled order (noted now or before)
      */
     protected function noteLateApproval(MageOrder $mageOrder, array $callback)
     {
@@ -634,44 +1133,188 @@ extends         Mage_Payment_Model_Method_Abstract
 
         if (    $mageOrder->getState() !== MageOrder::STATE_CANCELED
             ||  !isset($callback['status']) || $callback['status'] !== PaynetTransaction::STATUS_APPROVED
-            ||  $magePayment->getAdditionalInformation('paynet_late_approval_noted')
             ||  !(   $magePayment->getAdditionalInformation('paynet_unknown_result')
                   || (string) $magePayment->getLastTransId() !== ''))
         {
-            return;
+            return false;
         }
 
-        // Only a request signed with the key of the shop is noted
+        // Only a request signed with the key of the shop is noted. A signature that does not match
+        // is final; a failure of the processing (the key, the lock, the database) is temporary:
+        // the notification is answered with 503 and comes again.
+        if (!$this->hasGatewaySignature($mageOrder, $callback))
+        {
+            return false;
+        }
+
+        if ($magePayment->getAdditionalInformation('paynet_late_approval_noted'))
+        {
+            return true;
+        }
+
+        $text = 'PaynetEasy: an approval of the payment came for this cancelled order. '
+              . 'Check the payment in the PaynetEasy merchant interface: it may need a refund or the order a restore.';
+
+        if ($this->addNoteOnce($mageOrder, $text, 'paynet_late_approval_noted'))
+        {
+            Mage::log("PaynetEasy: an approval came for the cancelled order '" . $mageOrder->getIncrementId() . "'", Zend_Log::ERR, 'exception.log', true);
+        }
+
+        return true;
+    }
+
+    /**
+     * Writes a private note once for the order: under the lock of the order, after reading the
+     * order, its payment and its history again. The mark (when given) is saved after the note; a
+     * note saved earlier without its mark is not repeated. A busy lock or a failure is temporary
+     * (the notification is answered with 503 and comes again).
+     *
+     * @param       MageOrder       $mageOrder          Magento order
+     * @param       string          $text               Note text
+     * @param       string|null     $mark               Additional information key of the payment that marks the note
+     *
+     * @return      bool                                True if the note was written now
+     *
+     * @throws      RuntimeException                    With LOCK_ERROR_CODE or TEMPORARY_ERROR_CODE
+     */
+    protected function addNoteOnce(MageOrder $mageOrder, $text, $mark = null)
+    {
         try
         {
-            $response = new CallbackResponse($callback);
-            $key      = $this->getPaynetTransaction($mageOrder)->getQueryConfig()->getSigningKey();
-            $expected = sha1($response->getStatus() . $response->getPaymentPaynetId() . $response->getPaymentClientId() . $key);
-
-            if (    (string) $response->getPaymentClientId() !== (string) $mageOrder->getIncrementId()
-                ||  !hash_equals($expected, (string) $response->getControlCode()))
-            {
-                return;
-            }
+            $locked = $this->lockOrder($mageOrder);
         }
-        catch (Exception $e)
+        catch (\Throwable $e)
         {
-            return;
+            throw new RuntimeException('The note was not written: ' . self::safeErrorText($e), self::TEMPORARY_ERROR_CODE);
         }
 
-        $magePayment->setAdditionalInformation('paynet_late_approval_noted', 1)->save();
-        $mageOrder->addStatusHistoryComment(
-            'PaynetEasy: an approval of the payment came for this cancelled order. '
-            . 'Check the payment in the PaynetEasy merchant interface: it may need a refund or the order a restore.'
-        )->save();
-        Mage::log("PaynetEasy: an approval came for the cancelled order '" . $mageOrder->getIncrementId() . "'", Zend_Log::ERR, 'exception.log', true);
+        if (!$locked)
+        {
+            throw new RuntimeException('The order is being processed by another request', self::LOCK_ERROR_CODE);
+        }
+
+        try
+        {
+            $mageOrder   = $this->getMageOrder((string) $mageOrder->getIncrementId());
+            $magePayment = $mageOrder->getPayment();
+
+            if (($mark !== null && $magePayment->getAdditionalInformation($mark)) || $this->hasHistoryNote($mageOrder, $text))
+            {
+                if ($mark !== null && !$magePayment->getAdditionalInformation($mark))
+                {
+                    $magePayment->setAdditionalInformation($mark, 1)->save();
+                }
+
+                return false;
+            }
+
+            $mageOrder->addStatusHistoryComment($text)
+                ->setIsCustomerNotified(false)
+                ->setIsVisibleOnFront(0)
+                ->save();
+
+            if ($mark !== null)
+            {
+                $magePayment->setAdditionalInformation($mark, 1)->save();
+            }
+
+            return true;
+        }
+        catch (\Throwable $e)
+        {
+            throw new RuntimeException('The note was not written: ' . self::safeErrorText($e), self::TEMPORARY_ERROR_CODE);
+        }
+        finally
+        {
+            $this->unlockOrder($mageOrder);
+        }
+    }
+
+    /**
+     * A signed notification of another operation than the sale (a refund, a chargeback, any
+     * other type): the order is not changed, the merchant gets one private note per payment id,
+     * type and status.
+     *
+     * @param       MageOrder       $mageOrder          Magento order
+     * @param       array           $callback           Request fields
+     * @param       string          $type               Type of the notification
+     *
+     * @throws      ValidationException                 The request is not signed by the gateway
+     */
+    protected function noteOtherOperation(MageOrder $mageOrder, array $callback, $type)
+    {
+        if (!$this->hasGatewaySignature($mageOrder, $callback))
+        {
+            throw new ValidationException('Invalid control code');
+        }
+
+        $paynetId = isset($callback['orderid']) && self::isPaynetId($callback['orderid']) ? (string) $callback['orderid'] : '?';
+        $status   = isset($callback['status']) && preg_match('/^[a-z-]{1,20}$/', (string) $callback['status']) ? (string) $callback['status'] : '?';
+        $shown    = preg_match('/^[a-z_-]{1,32}$/', $type) ? $type : '?';
+        $amount   = isset($callback['amount']) && is_numeric($callback['amount']) ? ' for ' . (string) $callback['amount'] : '';
+
+        if ($this->addNoteOnce($mageOrder, 'PaynetEasy: a ' . $shown . ' notification of the payment ' . $paynetId
+            . ' (status ' . $status . ')' . $amount . ' came for this order. The order is not changed: check the payment'
+            . ' in the PaynetEasy merchant interface and update the order if needed.'))
+        {
+            Mage::log("Order '" . $mageOrder->getIncrementId() . "': a {$shown} notification of the payment {$paynetId} ({$status}) was noted", Zend_Log::ERR, null, true);
+        }
+    }
+
+    /**
+     * True if the request is signed with the key of the shop for this order (status, payment id
+     * and order id). A key that can not be read throws (temporary failure).
+     *
+     * @param       MageOrder       $mageOrder          Magento order
+     * @param       array           $callback           Request fields
+     *
+     * @return      bool
+     */
+    protected function hasGatewaySignature(MageOrder $mageOrder, array $callback)
+    {
+        $response = new CallbackResponse(array_filter($callback, 'is_scalar'));
+        $key      = $this->getMerchantKey();
+        $control  = (string) $response->getControlCode();
+
+        return $control !== ''
+            && (string) $response->getPaymentClientId() === (string) $mageOrder->getIncrementId()
+            && hash_equals(sha1($response->getStatus() . $response->getPaymentPaynetId() . $response->getPaymentClientId() . $key), $control);
+    }
+
+    /**
+     * The signing key of the shop settings. A key that can not be read now (empty, or the
+     * decryption failed) is a temporary failure: a notification is answered with 503 and comes
+     * again once the settings are fixed; it is never taken as a signature mismatch.
+     *
+     * @return      string
+     *
+     * @throws      RuntimeException                With TEMPORARY_ERROR_CODE
+     */
+    protected function getMerchantKey()
+    {
+        try
+        {
+            $key = (string) Mage::helper('paynet')->decryptMerchantKey($this->getConfigData('merchant_key'));
+        }
+        catch (\Throwable $e)
+        {
+            throw new RuntimeException('The merchant key can not be read: ' . self::safeErrorText($e), self::TEMPORARY_ERROR_CODE);
+        }
+
+        if ($key === '')
+        {
+            throw new RuntimeException('The merchant key is not set', self::TEMPORARY_ERROR_CODE);
+        }
+
+        return $key;
     }
 
     /**
      * True if the request carries the gateway signature for the order: the status, the payment
      * id and the order id are signed with the key of the shop, and the payment id is the payment
      * of the order (a card sale without an answer has no id yet). A request without it is not
-     * from the gateway.
+     * from the gateway. When the check itself fails (the order or the settings can not be read),
+     * the answer is TRUE: the request may be genuine and must come again.
      *
      * @param       string      $orderId        Order ID of the request
      * @param       array       $callback       Request fields
@@ -689,11 +1332,12 @@ extends         Mage_Payment_Model_Method_Abstract
             }
 
             $response = new CallbackResponse(array_filter($callback, 'is_scalar'));
-            // The key of the settings: building the transaction would load the quote (direct sale)
-            $key      = (string) Mage::helper('paynet')->decryptMerchantKey($this->getConfigData('merchant_key'));
+            // The key of the settings: building the transaction would load the quote (direct sale).
+            // A key that can not be read throws: the check failed, the answer is TRUE below.
+            $key      = $this->getMerchantKey();
             $control  = (string) $response->getControlCode();
 
-            if (    $key === '' || $control === ''
+            if (    $control === ''
                 ||  (string) $response->getPaymentClientId() !== (string) $mageOrder->getIncrementId()
                 ||  !hash_equals(sha1($response->getStatus() . $response->getPaymentPaynetId() .
                                       $response->getPaymentClientId() . $key), $control))
@@ -713,11 +1357,14 @@ extends         Mage_Payment_Model_Method_Abstract
                 ? $stored === (string) $response->getPaymentPaynetId()
                 : (bool) $magePayment->getAdditionalInformation('paynet_unknown_result');
         }
-        catch (Exception $e)
+        catch (\Throwable $e)
         {
-            // The database can not be read now: the request may be a genuine notification that
-            // must come again (a forged one gets the same answer and changes nothing)
-            return $e instanceof PDOException || $e instanceof Zend_Db_Exception;
+            // Not a signature mismatch: the order, the settings or the database can not be read
+            // now (or an error of PHP). The request may be a genuine notification that must come
+            // again; a forged one gets the same answer and changes nothing.
+            Mage::log("Order '" . (int) $orderId . "': the notification signature was not checked: " . self::safeErrorText($e), Zend_Log::ERR, null, true);
+
+            return true;
         }
     }
 
@@ -726,13 +1373,20 @@ extends         Mage_Payment_Model_Method_Abstract
      * order lock is busy, the status request failed, the gateway does not confirm the approval
      * yet or the shop failed (database). Data that do not match the payment are final.
      *
-     * @param       Exception       $e
+     * @param       \Throwable      $e
      *
      * @return      bool
      */
-    public static function isTemporaryFailure(Exception $e)
+    public static function isTemporaryFailure(\Throwable $e)
     {
-        if ($e->getCode() === self::LOCK_ERROR_CODE || $e instanceof PDOException || $e instanceof Zend_Db_Exception)
+        // Not an exception (an error of PHP): a failure of the shop, not of the request data
+        if (!$e instanceof Exception)
+        {
+            return true;
+        }
+
+        if (    $e->getCode() === self::LOCK_ERROR_CODE || $e->getCode() === self::TEMPORARY_ERROR_CODE
+            ||  $e instanceof PDOException || $e instanceof Zend_Db_Exception)
         {
             return true;
         }
@@ -771,6 +1425,198 @@ extends         Mage_Payment_Model_Method_Abstract
     }
 
     /**
+     * True if the order is paid (read from the database now)
+     *
+     * @param       string      $orderId        Order ID
+     *
+     * @return      bool
+     */
+    public function isOrderPaid($orderId)
+    {
+        $mageOrder = $this->getMageOrder($orderId);
+
+        return $mageOrder && $mageOrder->getId() && $mageOrder->getPayment()->getMethod() == $this->_code
+            && $this->isOrderFullyPaid($mageOrder);
+    }
+
+    /**
+     * True if the order is paid in full: processing or complete, with a payment and no balance
+     *
+     * @param       MageOrder       $mageOrder          Magento order
+     *
+     * @return      bool
+     */
+    protected function isOrderFullyPaid(MageOrder $mageOrder)
+    {
+        if (!$this->orderStateResponse($mageOrder)->isApproved())
+        {
+            return false;
+        }
+
+        // Fully paid only: a partly paid order still has a balance
+        return (float) $mageOrder->getTotalDue() <= 0.0001
+            || (float) $mageOrder->getBaseTotalPaid() >= (float) $mageOrder->getBaseGrandTotal();
+    }
+
+    /**
+     * The outcome of the order for the customer after an error, from one reading of the order:
+     * 'paid' (paid in full), 'failed' (new, nothing started, or cancelled: it can be paid
+     * again), or 'unknown' for anything else (waiting for its payment, partly paid, not found,
+     * not paid with this method, or can not be read)
+     *
+     * @param       string|int      $orderId        Order increment ID
+     *
+     * @return      string
+     */
+    public function getOrderOutcome($orderId)
+    {
+        try
+        {
+            $mageOrder = $this->getMageOrder($orderId);
+            if (!$mageOrder || !$mageOrder->getId() || $mageOrder->getPayment()->getMethod() != $this->_code)
+            {
+                return 'unknown';
+            }
+
+            if ($this->isOrderFullyPaid($mageOrder))
+            {
+                return 'paid';
+            }
+
+            return in_array($mageOrder->getState(), array(MageOrder::STATE_NEW, MageOrder::STATE_CANCELED), true)
+                ? 'failed'
+                : 'unknown';
+        }
+        catch (\Throwable $e)
+        {
+            return 'unknown';
+        }
+    }
+
+    /**
+     * The answer for the customer while the order is not changed by this request, from the order
+     * read again: a paid order is shown as paid, an order that still waits for its payment gets
+     * the wait page. Any other order gets the gateway answer; the page checks the order itself.
+     *
+     * @param       string|int                                      $orderId        Order ID
+     * @param       \PaynetEasy\PaynetEasyApi\Transport\Response    $response       Gateway answer
+     *
+     * @return      \PaynetEasy\PaynetEasyApi\Transport\Response
+     */
+    protected function waitOrStateResponse($orderId, $response)
+    {
+        $mageOrder = $this->getMageOrder($orderId);
+
+        if ($mageOrder->getState() == MageOrder::STATE_PENDING_PAYMENT)
+        {
+            $wait = new \PaynetEasy\PaynetEasyApi\Transport\Response(array('status' => PaynetTransaction::STATUS_PROCESSING));
+
+            return $wait->setNeededAction(\PaynetEasy\PaynetEasyApi\Transport\Response::NEEDED_STATUS_UPDATE);
+        }
+
+        if ($this->orderStateResponse($mageOrder)->isApproved())
+        {
+            return $this->orderStateResponse($mageOrder);
+        }
+
+        return $response;
+    }
+
+    /**
+     * Takes the lock of the order by its increment ID (see lockOrder()).
+     *
+     * @param       string      $orderId        Order increment ID
+     *
+     * @return      bool                        False if there is no such order or the lock was not received in time
+     */
+    public function lockOrderById($orderId)
+    {
+        $mageOrder = $this->getMageOrder($orderId);
+
+        return $mageOrder && $mageOrder->getId() && $this->lockOrder($mageOrder);
+    }
+
+    /**
+     * Releases the lock of the order taken with lockOrderById()
+     *
+     * @param       string      $orderId        Order increment ID
+     */
+    public function unlockOrderById($orderId)
+    {
+        try
+        {
+            $mageOrder = $this->getMageOrder($orderId);
+            if ($mageOrder && $mageOrder->getId())
+            {
+                $this->unlockOrder($mageOrder);
+            }
+        }
+        catch (\Throwable $e)
+        {
+            // The lock is released when the connection is closed
+        }
+    }
+
+    /**
+     * True if the history of the order (read from the database) has a note with this text
+     *
+     * @param       MageOrder       $mageOrder          Magento order
+     * @param       string          $text               Text the note contains
+     *
+     * @return      bool
+     */
+    protected function hasHistoryNote(MageOrder $mageOrder, $text)
+    {
+        foreach ($mageOrder->getStatusHistoryCollection(true) as $history)
+        {
+            if (strpos((string) $history->getComment(), (string) $text) !== false)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Adds a private note to the order history: the customer is not notified and does not see it.
+     * Only the note is saved, not the order. A failure to save it goes to the log.
+     *
+     * @param       MageOrder       $mageOrder          Magento order
+     * @param       string          $text               Note text
+     *
+     * @return      bool                                True if the note was saved
+     */
+    protected function addPrivateNote(MageOrder $mageOrder, $text)
+    {
+        try
+        {
+            $mageOrder->addStatusHistoryComment($text)
+                ->setIsCustomerNotified(false)
+                ->setIsVisibleOnFront(0)
+                ->save();
+
+            return true;
+        }
+        catch (\Throwable $e)
+        {
+            Mage::log("Order '" . $mageOrder->getIncrementId() . "': a note was not saved: " . self::safeErrorText($e), Zend_Log::ERR, null, true);
+
+            return false;
+        }
+    }
+
+    /**
+     * Adds the card data for the first request of the payment (only the sale request needs it).
+     *
+     * @param       PaynetTransaction       $paynetTransaction      PaynetEasy payment transaction
+     * @param       MageOrder               $mageOrder              Magento order
+     */
+    protected function addSaleData(PaynetTransaction $paynetTransaction, MageOrder $mageOrder)
+    {
+    }
+
+    /**
      * Takes the lock of the order. The lock belongs to the database connection
      * and is released by unlockOrder() or when the connection is closed.
      *
@@ -796,7 +1642,7 @@ extends         Mage_Payment_Model_Method_Abstract
             $this->getLockConnection()
                 ->fetchOne('SELECT RELEASE_LOCK(?)', array($this->getOrderLockName($mageOrder)));
         }
-        catch (Exception $e)
+        catch (\Throwable $e)
         {
             // The lock is released when the connection is closed
         }
@@ -1305,11 +2151,11 @@ extends         Mage_Payment_Model_Method_Abstract
      * Error text for logs and order data: without field values (card data may be
      * among them) and without the stack trace.
      *
-     * @param       Exception       $e
+     * @param       \Throwable      $e
      *
      * @return      string
      */
-    public static function safeErrorText(Exception $e)
+    public static function safeErrorText(\Throwable $e)
     {
         $message = preg_replace("/Value '[^']*'/i", "Value '***'", $e->getMessage());
         $message = preg_replace('/\d{6,}/', '***', $message);

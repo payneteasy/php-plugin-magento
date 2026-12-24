@@ -25,6 +25,25 @@ extends         Mage_Core_Controller_Front_Action
     const STATUS_REFRESH_LIMIT = 60;
 
     /**
+     * Seconds between two gateway requests of the status page of one order (customer requests)
+     */
+    const STATUS_WINDOW_SECONDS = 3;
+
+    /**
+     * Seconds in which the same signed notification (the same control code) is processed once;
+     * a repeat in the window gets 503 with Retry-After
+     */
+    const NOTIFICATION_WINDOW_SECONDS = 3;
+
+    /**
+     * Kinds of a result request, found before the order is read
+     */
+    const REQUEST_GATEWAY   = 'gateway';
+    const REQUEST_OWNER     = 'owner';
+    const REQUEST_OTHER     = 'other';
+    const REQUEST_RETRY     = 'retry';
+
+    /**
      * Start order processing and redirect to PaynetEasy
      */
     public function redirectAction()
@@ -37,8 +56,9 @@ extends         Mage_Core_Controller_Front_Action
 
         try
         {
-            $callbackUrl = Mage::getUrl("paynet/{$this->getModelCode()}/process",
-                                        array('_secure' => true, 'order_id' => $orderId));
+            // The return address carries the return token of the order (the 3-D Secure return
+            // and the gateway notification use it too)
+            $callbackUrl = $this->getResultUrl('process', $orderId);
 
             if ($orderId === '')
             {
@@ -136,8 +156,7 @@ extends         Mage_Core_Controller_Front_Action
     {
         $this
             ->getResponse()
-            ->setRedirect(Mage::getUrl("paynet/{$this->getModelCode()}/status",
-                                       array('_secure' => true, 'order_id' => $orderId)))
+            ->setRedirect($this->getResultUrl('status', $orderId))
         ;
     }
 
@@ -178,8 +197,7 @@ extends         Mage_Core_Controller_Front_Action
 
             if ($found)
             {
-                return $this->getResponse()->setRedirect(Mage::getUrl("paynet/{$this->getModelCode()}/status",
-                                                         array('_secure' => true, 'order_id' => $orderId)));
+                return $this->getResponse()->setRedirect($this->getResultUrl('status', $orderId));
             }
 
             return $this->errorRedirect('payment_unknown');
@@ -199,12 +217,21 @@ extends         Mage_Core_Controller_Front_Action
     {
         $orderId   = $this->getRequestOrderId();
 
-        // The page (it may show the 3-D Secure form) is only for the customer
-        // who has just placed this order
-        if ($orderId === '' || $orderId !== (string) $this->getSession()->getLastRealOrderId())
+        // The page (it may show the 3-D Secure form) is only for the customer of the order: a
+        // valid return token, the order of the checkout session or of the logged-in customer.
+        // Anyone else gets the same answer for any order number, the order is not touched.
+        try
         {
-            $this->_redirect('checkout/cart');
-            return;
+            $owner = $orderId !== '' && $this->isResultOwner($orderId);
+        }
+        catch (\Throwable $e)
+        {
+            $owner = false;
+        }
+
+        if (!$owner)
+        {
+            return $this->outsiderAnswer(false);
         }
 
         // The wait page refreshes a limited number of times
@@ -215,6 +242,13 @@ extends         Mage_Core_Controller_Front_Action
 
         try
         {
+            // At most one gateway request for the order in the window: inside it the customer
+            // gets the wait page (the refresh counter of the address can be reset, the window not)
+            if (!$this->getModel()->claimWindow('status|' . $this->getModelCode() . '|' . $orderId, self::STATUS_WINDOW_SECONDS))
+            {
+                return $this->renderWaitPage($orderId, $refresh);
+            }
+
             $response = $this
                 ->getModel()
                 ->updateStatus($orderId)
@@ -235,14 +269,7 @@ extends         Mage_Core_Controller_Front_Action
                     return $this->errorRedirect('payment_unknown');
                 }
 
-                $statusUrl = Mage::getUrl("paynet/{$this->getModelCode()}/status",
-                                    array('_secure' => true, 'order_id' => $orderId, 'refresh' => $refresh + 1));
-
-                $this->loadLayout();
-                $this->getLayout()->getBlock('root')->setTemplate('page/1column.phtml');
-                $this->getLayout()->getBlock('head')->setTitle($this->__('status_title'));
-                $this->getLayout()->getBlock('paynet_status')->assign('formAction', $statusUrl);
-                $this->renderLayout();
+                $this->renderWaitPage($orderId, $refresh);
             }
             // 3D-auth process
             elseif ($response->isShowHtmlNeeded())
@@ -278,6 +305,23 @@ extends         Mage_Core_Controller_Front_Action
 
             return $this->failureRedirect($orderId, $approved);
         }
+    }
+
+    /**
+     * The wait page of the order: it refreshes itself with the next refresh number
+     *
+     * @param       string      $orderId        Order increment ID
+     * @param       int         $refresh        Refresh number of this request
+     */
+    protected function renderWaitPage($orderId, $refresh)
+    {
+        $statusUrl = $this->getResultUrl('status', $orderId, array('refresh' => min((int) $refresh + 1, self::STATUS_REFRESH_LIMIT)));
+
+        $this->loadLayout();
+        $this->getLayout()->getBlock('root')->setTemplate('page/1column.phtml');
+        $this->getLayout()->getBlock('head')->setTitle($this->__('status_title'));
+        $this->getLayout()->getBlock('paynet_status')->assign('formAction', $statusUrl);
+        $this->renderLayout();
     }
 
     /**
@@ -328,6 +372,50 @@ extends         Mage_Core_Controller_Front_Action
 
         // The gateway's own notification (callback=1) is answered at once, without a redirect
         $isServerCallback = (string) $this->getRequest()->getParam('callback') === '1';
+
+        // The kind of the request is found before the order is read: a request signed by the
+        // gateway is processed; the customer of the order (return token, session) gets the result;
+        // anyone else gets the same answer for any order number, without a lock, a gateway request
+        // or a database write
+        $kind = $this->classifyResultRequest($orderId, $callback, $isServerCallback);
+
+        if ($kind === self::REQUEST_RETRY)
+        {
+            // The key of the shop can not be read now (the same for any order): a genuine
+            // notification must come again
+            return $this->answerServerCallback(false, true);
+        }
+
+        if ($kind === self::REQUEST_OTHER)
+        {
+            return $this->outsiderAnswer($isServerCallback);
+        }
+
+        // The same signed notification (the same control code) is processed once in the window:
+        // a repeat comes again later
+        if ($kind === self::REQUEST_GATEWAY && $isServerCallback)
+        {
+            $control = '';
+            foreach (array('control', 'merchant_control') as $field)
+            {
+                if ($control === '' && isset($callback[$field]) && is_scalar($callback[$field]))
+                {
+                    $control = (string) $callback[$field];
+                }
+            }
+
+            $windowFree = $this->getModel()->claimWindow('notification|' . $this->getModelCode() . '|' . $orderId . '|' . $control,
+                                                         self::NOTIFICATION_WINDOW_SECONDS);
+        }
+        else
+        {
+            $windowFree = true;
+        }
+
+        if (!$windowFree)
+        {
+            return $this->answerServerCallback(false, true, self::NOTIFICATION_WINDOW_SECONDS);
+        }
 
         try
         {
@@ -406,8 +494,9 @@ extends         Mage_Core_Controller_Front_Action
      *
      * @param       bool        $processed      True if the notification was processed
      * @param       bool        $retry          The notification could not be processed now: 503, the gateway sends it again
+     * @param       int         $retryAfter     Seconds of the Retry-After header of a 503 answer
      */
-    protected function answerServerCallback($processed, $retry = false)
+    protected function answerServerCallback($processed, $retry = false, $retryAfter = 60)
     {
         $response = $this->getResponse();
 
@@ -419,8 +508,134 @@ extends         Mage_Core_Controller_Front_Action
 
         if (!$processed && $retry)
         {
-            $response->setHeader('Retry-After', '60', true);
+            $response->setHeader('Retry-After', (string) (int) $retryAfter, true);
         }
+    }
+
+    /**
+     * The kind of a result request, found before the order is read (no lock, no gateway request,
+     * no database write):
+     * - REQUEST_GATEWAY: signed with the key of the shop for this order number;
+     * - REQUEST_OWNER: a customer return (not a notification) with a valid return token, or the
+     *   order of the checkout session or of the logged-in customer;
+     * - REQUEST_OTHER: anyone else;
+     * - REQUEST_RETRY: a notification whose signature can not be checked now (the key of the
+     *   shop can not be read).
+     *
+     * @param       string      $orderId            Order increment ID of the request
+     * @param       array       $callback           Request fields
+     * @param       bool        $isServerCallback   The request is the gateway notification address (callback=1)
+     *
+     * @return      string                          One of REQUEST_*
+     */
+    protected function classifyResultRequest($orderId, array $callback, $isServerCallback)
+    {
+        if ($orderId === '')
+        {
+            return self::REQUEST_OTHER;
+        }
+
+        try
+        {
+            if ($this->getModel()->isGatewaySignedFor($orderId, $callback))
+            {
+                return self::REQUEST_GATEWAY;
+            }
+        }
+        catch (\Throwable $e)
+        {
+            // Logged only with the logging of Magento on: the answer below is the same for any order
+            Mage::log('PaynetEasy: the signature of a result request was not checked: '
+                . PaynetEasy_Paynet_Model_Abstract::safeErrorText($e), Zend_Log::ERR);
+
+            if ($isServerCallback)
+            {
+                return self::REQUEST_RETRY;
+            }
+        }
+
+        // A notification is from the gateway only when it is signed
+        if ($isServerCallback)
+        {
+            return self::REQUEST_OTHER;
+        }
+
+        try
+        {
+            return $this->isResultOwner($orderId) ? self::REQUEST_OWNER : self::REQUEST_OTHER;
+        }
+        catch (\Throwable $e)
+        {
+            return self::REQUEST_OTHER;
+        }
+    }
+
+    /**
+     * True if the request comes from the customer of the order: a valid return token in the
+     * address, the order just placed in this checkout session, or an order of the logged-in
+     * customer (orders started before the return token are recognised this way)
+     *
+     * @param       string      $orderId            Order increment ID of the request
+     *
+     * @return      bool
+     */
+    protected function isResultOwner($orderId)
+    {
+        if ($this->getModel()->isReturnTokenValid($orderId, $this->getRequest()->getParam('rt')))
+        {
+            return true;
+        }
+
+        if ($this->isSessionOrder($orderId))
+        {
+            return true;
+        }
+
+        $customerSession = Mage::getSingleton('customer/session');
+
+        return $customerSession->isLoggedIn()
+            && $this->getModel()->isCustomerOrder($orderId, $customerSession->getCustomerId());
+    }
+
+    /**
+     * The answer to a result request of anyone but the gateway or the customer of the order: the
+     * same for any order number, given without touching the order. A notification gets 400, a
+     * browser goes to the home page with no message.
+     *
+     * @param       bool        $isServerCallback   The request is the gateway notification address (callback=1)
+     */
+    protected function outsiderAnswer($isServerCallback)
+    {
+        if ($isServerCallback)
+        {
+            return $this->answerServerCallback(false, false);
+        }
+
+        return $this->_redirect('', array('_secure' => true));
+    }
+
+    /**
+     * An address of the plugin for the customer of the order (return, status page) with the
+     * return token of the order. Without a readable key the address has no token: the customer
+     * is recognised by the session then.
+     *
+     * @param       string      $action             Controller action (process, status)
+     * @param       string      $orderId            Order increment ID
+     * @param       array       $params             More parameters of the address
+     *
+     * @return      string
+     */
+    protected function getResultUrl($action, $orderId, array $params = array())
+    {
+        $params = array_merge(array('_secure' => true, 'order_id' => (string) $orderId), $params);
+
+        $token = $this->getModel()->getReturnToken((string) $orderId);
+        if ($token !== '')
+        {
+            $params['rt'] = $token;
+        }
+
+        return Mage::getUrl("paynet/{$this->getModelCode()}/{$action}", $params);
     }
 
     /**

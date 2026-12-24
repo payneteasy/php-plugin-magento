@@ -8,16 +8,16 @@
     "packages": [
         {
             "name": "payneteasy/php-library-payneteasy-api",
-            "version": "v1.1.9",
+            "version": "v1.1.10",
             "source": {
                 "type": "git",
                 "url": "https://github.com/payneteasy/php-library-payneteasy-api.git",
-                "reference": "6b122a289c7ec17df0dcb52072164e9aff42b9ce"
+                "reference": "12b1ba5637ce202e8bddb9ea1dbb00aff9fe75dd"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/payneteasy/php-library-payneteasy-api/zipball/6b122a289c7ec17df0dcb52072164e9aff42b9ce",
-                "reference": "6b122a289c7ec17df0dcb52072164e9aff42b9ce",
+                "url": "https://api.github.com/repos/payneteasy/php-library-payneteasy-api/zipball/12b1ba5637ce202e8bddb9ea1dbb00aff9fe75dd",
+                "reference": "12b1ba5637ce202e8bddb9ea1dbb00aff9fe75dd",
                 "shasum": ""
             },
             "require": {
@@ -70,10 +70,10 @@
                 "payneteasy"
             ],
             "support": {
-                "source": "https://github.com/payneteasy/php-library-payneteasy-api/tree/v1.1.9",
+                "source": "https://github.com/payneteasy/php-library-payneteasy-api/tree/v1.1.10",
                 "issues": "https://github.com/payneteasy/php-library-payneteasy-api/issues"
             },
-            "time": "2026-12-09T12:57:54+00:00"
+            "time": "2026-12-23T15:29:48+00:00"
         }
     ],
     "packages-dev": [],

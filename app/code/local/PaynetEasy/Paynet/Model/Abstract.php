@@ -1272,13 +1272,170 @@ extends         Mage_Payment_Model_Method_Abstract
      */
     protected function hasGatewaySignature(MageOrder $mageOrder, array $callback)
     {
+        return $this->isGatewaySignedFor((string) $mageOrder->getIncrementId(), $callback);
+    }
+
+    /**
+     * True if the request is signed with the key of the shop for this order number (status,
+     * payment id and order id). The order is not read: the kind of a result request is found
+     * before the order is touched. A key that can not be read throws (temporary failure).
+     *
+     * @param       string          $orderId            Order increment ID of the request
+     * @param       array           $callback           Request fields
+     *
+     * @return      bool
+     *
+     * @throws      RuntimeException                    With TEMPORARY_ERROR_CODE
+     */
+    public function isGatewaySignedFor($orderId, array $callback)
+    {
         $response = new CallbackResponse(array_filter($callback, 'is_scalar'));
         $key      = $this->getMerchantKey();
         $control  = (string) $response->getControlCode();
 
-        return $control !== ''
-            && (string) $response->getPaymentClientId() === (string) $mageOrder->getIncrementId()
+        return $control !== '' && (string) $orderId !== ''
+            && (string) $response->getPaymentClientId() === (string) $orderId
             && hash_equals(sha1($response->getStatus() . $response->getPaymentPaynetId() . $response->getPaymentClientId() . $key), $control);
+    }
+
+    /**
+     * Return token of the order: the first 32 hex digits of HMAC-SHA256("return:" + order number)
+     * with the control key of the shop. Nothing is stored; a new control key makes old tokens
+     * invalid (the customer is then recognised by the session only). An empty string when the
+     * key can not be read.
+     *
+     * @param       string          $orderId            Order increment ID
+     *
+     * @return      string
+     */
+    public function getReturnToken($orderId)
+    {
+        if ((string) $orderId === '')
+        {
+            return '';
+        }
+
+        try
+        {
+            $key = $this->getMerchantKey();
+        }
+        catch (\Throwable $e)
+        {
+            return '';
+        }
+
+        return substr(hash_hmac('sha256', 'return:' . (string) $orderId, $key), 0, 32);
+    }
+
+    /**
+     * True if the token is the return token of the order (see getReturnToken())
+     *
+     * @param       string          $orderId            Order increment ID
+     * @param       mixed           $token              Token from the request
+     *
+     * @return      bool
+     */
+    public function isReturnTokenValid($orderId, $token)
+    {
+        if (!is_string($token) || !preg_match('/^[0-9a-f]{32}$/D', $token))
+        {
+            return false;
+        }
+
+        $expected = $this->getReturnToken($orderId);
+
+        return $expected !== '' && hash_equals($expected, $token);
+    }
+
+    /**
+     * Takes the window of a key (the gateway requests of an order for its customer, one
+     * notification): FALSE when the key was taken less than $seconds ago or its lock was not
+     * received in time, TRUE otherwise (the key is taken now). The window is kept in the cache
+     * of Magento; when the cache can not be used the request is not limited.
+     *
+     * @param       string          $key                Window key
+     * @param       int             $seconds            Window length
+     *
+     * @return      bool
+     */
+    public function claimWindow($key, $seconds)
+    {
+        $connection = null;
+        $lockName   = null;
+
+        try
+        {
+            $connection = $this->getLockConnection();
+            $config     = $connection->getConfig();
+            $scope      = is_array($config) && isset($config['dbname']) ? $config['dbname'] : '';
+            $lockName   = 'paynet_w_' . sha1($scope . '|' . $key);
+
+            // The read and the write of the window are made under a short lock of the key. It is
+            // taken while no lock of an order is held (MySQL before 5.7 keeps one lock per connection)
+            if (!(int) $connection->fetchOne('SELECT GET_LOCK(?, ?)', array($lockName, 1)))
+            {
+                return false;
+            }
+        }
+        catch (\Throwable $e)
+        {
+            // No lock: the window is still read and written
+            $connection = null;
+        }
+
+        try
+        {
+            $cacheId = 'PAYNET_WINDOW_' . sha1((string) $key);
+            $now     = microtime(true);
+            $last    = Mage::app()->loadCache($cacheId);
+
+            if (is_numeric($last) && $now >= (float) $last && $now - (float) $last < $seconds)
+            {
+                return false;
+            }
+
+            Mage::app()->saveCache(sprintf('%.6F', $now), $cacheId, array('PAYNET_WINDOW'), (int) $seconds + 5);
+        }
+        catch (\Throwable $e)
+        {
+            Mage::log('PaynetEasy: the request window can not be used, the request is not limited: ' . self::safeErrorText($e), Zend_Log::ERR);
+        }
+        finally
+        {
+            if ($connection !== null)
+            {
+                try
+                {
+                    $connection->fetchOne('SELECT RELEASE_LOCK(?)', array($lockName));
+                }
+                catch (\Throwable $e)
+                {
+                    // The lock is released when the connection is closed
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * True if the order with this increment ID belongs to the customer (read-only)
+     *
+     * @param       string          $orderId            Order increment ID
+     * @param       int             $customerId         Customer ID
+     *
+     * @return      bool
+     */
+    public function isCustomerOrder($orderId, $customerId)
+    {
+        if ((string) $orderId === '' || (int) $customerId <= 0)
+        {
+            return false;
+        }
+
+        $mageOrder = $this->getMageOrder($orderId);
+
+        return $mageOrder && $mageOrder->getId() && (int) $mageOrder->getCustomerId() === (int) $customerId;
     }
 
     /**

@@ -3,7 +3,7 @@
 <config>
     <modules>
         <PaynetEasy_Paynet>
-            <version>1.1.17</version>
+            <version>1.1.18</version>
         </PaynetEasy_Paynet>
     </modules>
     <global>
@@ -62,6 +62,19 @@
             </modules>
         </translate>
     </adminhtml>
+    <crontab>
+        <jobs>
+            <!-- Card payments whose request got no answer: see PaynetEasy_Paynet_Model_Cron -->
+            <paynet_unknown_result>
+                <schedule>
+                    <cron_expr>*/15 * * * *</cron_expr>
+                </schedule>
+                <run>
+                    <model>paynet/cron::reconcile</model>
+                </run>
+            </paynet_unknown_result>
+        </jobs>
+    </crontab>
     <payment>
         <groups>
             <paynet_saleform>PaynetEasy Saleform</paynet_saleform>

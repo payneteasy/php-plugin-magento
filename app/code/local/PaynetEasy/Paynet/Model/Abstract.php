@@ -201,6 +201,32 @@ extends         Mage_Payment_Model_Method_Abstract
     protected $serverCallback = false;
 
     /**
+     * True in the cron job (see PaynetEasy_Paynet_Model_Cron): there is no customer session
+     *
+     * @var bool
+     */
+    protected $background = false;
+
+    /**
+     * True if the last lookupLostSale() got the exact answer that the gateway has no sale with
+     * the order number (error ORDER_NOT_FOUND)
+     *
+     * @var bool
+     */
+    protected $lastLookupNotFound = false;
+
+    /**
+     * Seconds after the mark of a card sale without an answer before the cron job acts on it
+     * (a sale the gateway does not know is taken as not made then)
+     */
+    const UNKNOWN_RELEASE_SECONDS       = 1800;
+
+    /**
+     * Seconds after the mark before the merchant is told once that the result is still not known
+     */
+    const UNKNOWN_NOTE_SECONDS          = 86400;
+
+    /**
      * @return      bool
      */
     public function isResultUnknown()
@@ -239,7 +265,9 @@ extends         Mage_Payment_Model_Method_Abstract
             // signed notification of the gateway can still be accepted for the order.
             if ($this->_initialApiMethod === 'sale')
             {
-                $magePayment->setAdditionalInformation('paynet_unknown_result', time())->save();
+                $magePayment->setAdditionalInformation('paynet_unknown_result', time())
+                    ->setAdditionalInformation('paynet_unknown_config', $this->getGatewayConfigKey())
+                    ->save();
                 $markerSaved = true;
             }
 
@@ -437,6 +465,12 @@ extends         Mage_Payment_Model_Method_Abstract
             return true;
         }
 
+        // The cron job has no customer session: only the saved block counts
+        if ($this->background)
+        {
+            return false;
+        }
+
         try
         {
             return (string) Mage::getSingleton('checkout/session')->getPaynetEasyNoAutoAttach() === (string) $mageOrder->getIncrementId();
@@ -511,6 +545,12 @@ extends         Mage_Payment_Model_Method_Abstract
      */
     protected function getSessionStartedPaymentId(MageOrder $mageOrder)
     {
+        // The cron job has no customer session
+        if ($this->background)
+        {
+            return '';
+        }
+
         try
         {
             $kept = Mage::getSingleton('checkout/session')->getPaynetEasyStartedPayment();
@@ -631,6 +671,197 @@ extends         Mage_Payment_Model_Method_Abstract
     }
 
     /**
+     * Marks the requests of this model as made by the cron job: there is no customer session
+     *
+     * @param       bool        $background
+     *
+     * @return      $this
+     */
+    public function setBackground($background)
+    {
+        $this->background = (bool) $background;
+
+        return $this;
+    }
+
+    /**
+     * Settles a card sale without an answer for the cron job (see PaynetEasy_Paynet_Model_Cron).
+     * The order waits for payment, its sale is marked and has no payment id:
+     * - the mark is younger than UNKNOWN_RELEASE_SECONDS: nothing is done ("young");
+     * - the gateway has a matching sale with the order number: it is attached and its status is
+     *   asked as on the status page ("attached");
+     * - the gateway has no sale with the order number (exact ORDER_NOT_FOUND): the sale was not
+     *   made, the order is cancelled with a private note ("cancelled"). The mark stays, so a late
+     *   approval of the gateway is still noted for the merchant;
+     * - the gateway answer decides nothing (several sales with the number, no answer): the order
+     *   waits; after UNKNOWN_NOTE_SECONDS the merchant is told once ("noted", otherwise "waiting").
+     *
+     * @param       string|int      $orderId        Order increment ID
+     *
+     * @return      string                          What was done
+     */
+    public function reconcileUnknownOrder($orderId)
+    {
+        $mageOrder = $this->getMageOrder($orderId);
+        $this->assertOwnOrder($mageOrder, $orderId);
+
+        $magePayment = $mageOrder->getPayment();
+        $since       = (int) $magePayment->getAdditionalInformation('paynet_unknown_result');
+        if (    $mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT
+            ||  $since <= 0
+            ||  (string) $magePayment->getLastTransId() !== '')
+        {
+            return 'skipped';
+        }
+
+        if (time() - $since < self::UNKNOWN_RELEASE_SECONDS)
+        {
+            return 'young';
+        }
+
+        // After a day the merchant has been told: the gateway is asked once an hour then
+        if (    time() - $since >= self::UNKNOWN_NOTE_SECONDS
+            &&  $magePayment->getAdditionalInformation('paynet_unresolved_noted')
+            &&  (int) date('i') >= 15)
+        {
+            return 'waiting';
+        }
+
+        if ($this->lookupLostSale($orderId))
+        {
+            try
+            {
+                $this->updateStatus($orderId);
+            }
+            catch (\Throwable $e)
+            {
+                // The payment is attached: its notification or the status page settles the order
+                Mage::log("Order '{$orderId}': the status of the attached payment was not read (" . get_class($e) . ')', Zend_Log::ERR, null, true);
+            }
+
+            return 'attached';
+        }
+
+        if ($this->lastLookupNotFound)
+        {
+            if (!$this->lockOrder($mageOrder))
+            {
+                return 'busy';
+            }
+            $locked = true;
+
+            try
+            {
+                // Read again: a notification may have brought the payment meanwhile
+                $mageOrder   = $this->getMageOrder($orderId);
+                $magePayment = $mageOrder->getPayment();
+                if (    $mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT
+                    ||  !$magePayment->getAdditionalInformation('paynet_unknown_result')
+                    ||  (string) $magePayment->getLastTransId() !== ''
+                    ||  (string) $magePayment->getAdditionalInformation('paynet_order_id') !== ''
+                    ||  $this->isAutoAttachBlocked($mageOrder))
+                {
+                    return 'skipped';
+                }
+
+                // The gateway was asked with other settings than the sale (another login, endpoint
+                // or mode, or a mark of an earlier version): its answer does not prove that the sale
+                // was not made, the order is left to the merchant
+                if ((string) $magePayment->getAdditionalInformation('paynet_unknown_config') !== $this->getGatewayConfigKey())
+                {
+                    $this->unlockOrder($mageOrder);
+                    $locked = false;
+
+                    return $this->noteUnresolved($orderId, 'PaynetEasy: the result of the card payment of this order is not known, and the gateway settings have changed since the payment was sent. '
+                        . 'Check the payment in the PaynetEasy merchant interface before any action with the order.') ? 'noted' : 'waiting';
+                }
+
+                $this->cancelOrder($mageOrder, 'PaynetEasy: the card payment request of this order got no answer, and the gateway has no payment with the order number '
+                    . round((time() - $since) / 60) . ' minutes later. The payment was not made: the order is cancelled.');
+            }
+            finally
+            {
+                if ($locked)
+                {
+                    $this->unlockOrder($mageOrder);
+                }
+            }
+
+            return 'cancelled';
+        }
+
+        if (time() - $since >= self::UNKNOWN_NOTE_SECONDS)
+        {
+            return $this->noteUnresolved($orderId, 'PaynetEasy: the result of the card payment of this order is still not known. '
+                . 'Check the payment in the PaynetEasy merchant interface before any action with the order.') ? 'noted' : 'waiting';
+        }
+
+        return 'waiting';
+    }
+
+    /**
+     * One private note for an order whose card payment result is still not known: under the order
+     * lock, only while the order still waits for payment with the mark and without a payment id
+     *
+     * @param       string|int      $orderId        Order increment ID
+     * @param       string          $text           Note text
+     *
+     * @return      bool                            True if the note was written now
+     */
+    protected function noteUnresolved($orderId, $text)
+    {
+        $mageOrder = $this->getMageOrder($orderId);
+        if (!$this->lockOrder($mageOrder))
+        {
+            return false;
+        }
+
+        try
+        {
+            $mageOrder   = $this->getMageOrder($orderId);
+            $magePayment = $mageOrder->getPayment();
+            if (    $mageOrder->getState() != MageOrder::STATE_PENDING_PAYMENT
+                ||  !$magePayment->getAdditionalInformation('paynet_unknown_result')
+                ||  (string) $magePayment->getLastTransId() !== ''
+                ||  $magePayment->getAdditionalInformation('paynet_unresolved_noted'))
+            {
+                return false;
+            }
+
+            $mageOrder->addStatusHistoryComment($text)
+                ->setIsCustomerNotified(false)
+                ->setIsVisibleOnFront(0)
+                ->save();
+            $magePayment->setAdditionalInformation('paynet_unresolved_noted', 1)->save();
+
+            return true;
+        }
+        finally
+        {
+            $this->unlockOrder($mageOrder);
+        }
+    }
+
+    /**
+     * Short key of the gateway settings the requests are sent with (login, endpoint, mode and the
+     * gateway address): a sale and a later lookup with another key went to different places
+     *
+     * @return      string
+     */
+    protected function getGatewayConfigKey()
+    {
+        $mode = (string) $this->getConfigData('gateway_mode');
+
+        return substr(sha1(implode('|', array(
+            (string) $this->getConfigData('merchant_login'),
+            (string) $this->getConfigData('endpoint_mode'),
+            (string) $this->getConfigData('endpoint_id'),
+            $mode,
+            (string) $this->getConfigData($mode === 'production' ? 'production_api_url' : 'sandbox_api_url'),
+        ))), 0, 16);
+    }
+
+    /**
      * A card sale of the order without an answer (marked, no payment id): the gateway is asked for
      * the sale by the order number (a status request without the payment id). A sale of this order,
      * of the order total and currency, a sale operation created around the time of the mark, becomes
@@ -647,6 +878,7 @@ extends         Mage_Payment_Model_Method_Abstract
      */
     public function lookupLostSale($orderId)
     {
+        $this->lastLookupNotFound = false;
         $mageOrder   = $this->getMageOrder($orderId);
         if (!$mageOrder || !$mageOrder->getId() || $mageOrder->getPayment()->getMethod() != $this->_code)
         {
@@ -686,6 +918,10 @@ extends         Mage_Payment_Model_Method_Abstract
 
         if ($field('type') !== 'status-response' || $field('merchant-order-id') !== $orderId || !self::isPaynetId($paynetId))
         {
+            // The gateway has no sale with the order number (only asked by the order number)
+            $this->lastLookupNotFound = $knownId === '' && $field('merchant-order-id') === $orderId
+                && $field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND';
+
             if ($field('merchant-order-id') === $orderId && !($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND'))
             {
                 // Only the code of the answer goes to the log
@@ -2149,7 +2385,10 @@ extends         Mage_Payment_Model_Method_Abstract
      */
     protected function cancelOrder(MageOrder $order, $message, array $errorData = array())
     {
-        $order->addStatusToHistory(MageOrder::STATE_CANCELED, Mage::helper('paynet')->__('cutomer_returned'));
+        if (!$this->background)
+        {
+            $order->addStatusToHistory(MageOrder::STATE_CANCELED, Mage::helper('paynet')->__('cutomer_returned'));
+        }
         $order->addStatusToHistory(MageOrder::STATE_CANCELED, $message);
         
         $order->cancel()
@@ -2178,7 +2417,10 @@ extends         Mage_Payment_Model_Method_Abstract
      */
     protected function completeOrder(MageOrder $order)
     {
-        $order->addStatusToHistory(MageOrder::STATE_PROCESSING, Mage::helper('paynet')->__('cutomer_returned'));
+        if (!$this->background)
+        {
+            $order->addStatusToHistory(MageOrder::STATE_PROCESSING, Mage::helper('paynet')->__('cutomer_returned'));
+        }
         
         if ($order->canInvoice()) {
             $invoice = $order->prepareInvoice();
